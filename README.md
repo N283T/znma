@@ -1,5 +1,7 @@
 # znma
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25615867.svg)](https://doi.org/10.5281/zenodo.25615867)
+
 Clean-room pure-Zig 0.17.1 **Normal Mode Analysis (NMA)** & **sparse symmetric eigenvalue solver** for biomolecular structures, with Lean 4.36.0 formal proofs of core Hessian and projection invariants.
 
 - **Zero external native/Python dependencies** at build or runtime (only [`zbiokit-commons`](https://github.com/N283T/zbiokit-commons) `v0.11.2`). On Apple Silicon (`aarch64-macos`), an optional self-contained `dlopen` Apple Metal compute backend compiles embedded MSL shaders at runtime (no Xcode SDK or extra link flags); Linux/x86 builds fall back cleanly to CPU.
