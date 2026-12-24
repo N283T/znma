@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const commons = @import("zbiokit_commons");
 const enm = @import("enm.zig");
 const linalg = @import("linalg.zig");
+const metal = @import("metal.zig");
 
 pub const Vec3 = commons.geom.Vec3;
 
@@ -125,35 +126,77 @@ pub fn calcBFactors(
 
 /// Normalized Dynamic Cross-Correlation Matrix (`N x N`, entries in `[-1, 1]`).
 pub fn calcDccm(allocator: Allocator, res: *const enm.NmaResult, n_modes_use: usize) Error![]f64 {
+    return calcDccmWithDevice(allocator, res, n_modes_use, .cpu, null);
+}
+
+/// Normalized DCCM with optional Metal GPU covariance accumulation (`dccm_accum`).
+/// Raw covariance is accumulated on GPU in FP32 with Kahan summation when Metal
+/// is selected and available, then normalized to `[-1, 1]` on CPU in FP64 so the
+/// diagonal is guaranteed exact `1.0`.
+pub fn calcDccmWithDevice(
+    allocator: Allocator,
+    res: *const enm.NmaResult,
+    n_modes_use: usize,
+    device: metal.DeviceKind,
+    used_device: ?*metal.DeviceKind,
+) Error![]f64 {
     const n = res.n_nodes;
     const cov = try allocator.alloc(f64, n * n);
     @memset(cov, 0.0);
 
     const k = @min(if (n_modes_use == 0) res.n_modes else n_modes_use, res.n_modes);
     const dof = res.dof_per_node;
-    for (0..k) |m| {
-        const lam = res.eigenvalues[m];
-        if (lam <= 1e-10) continue;
-        const inv_lam = 1.0 / lam;
-        const v = res.mode(m);
-        if (dof == 1) {
-            for (0..n) |i| {
-                const vi = v[i] * inv_lam;
-                for (i..n) |j| {
-                    cov[i * n + j] += vi * v[j];
-                }
+    var ran_gpu = false;
+
+    const want_gpu = switch (device) {
+        .cpu => false,
+        .metal => metal.enabled,
+        .auto => metal.enabled and (k * n * n >= metal.auto_dccm_min_work),
+    };
+    if (want_gpu and k > 0) {
+        var diag: metal.Diag = .{};
+        if (metal.getSharedContext(&diag)) |ctx| {
+            const weights = try allocator.alloc(f64, k);
+            defer allocator.free(weights);
+            for (0..k) |m| {
+                const lam = res.eigenvalues[m];
+                weights[m] = if (lam > 1e-10) 1.0 / lam else 0.0;
             }
-        } else {
-            for (0..n) |i| {
-                const ix = v[3 * i + 0] * inv_lam;
-                const iy = v[3 * i + 1] * inv_lam;
-                const iz = v[3 * i + 2] * inv_lam;
-                for (i..n) |j| {
-                    cov[i * n + j] += ix * v[3 * j + 0] + iy * v[3 * j + 1] + iz * v[3 * j + 2];
+            if (ctx.dccmAccum(res.eigenvectors, weights, n, k, dof, cov, &diag)) |_| {
+                ran_gpu = true;
+            } else |_| {
+                @memset(cov, 0.0);
+            }
+        }
+    }
+
+    if (!ran_gpu) {
+        for (0..k) |m| {
+            const lam = res.eigenvalues[m];
+            if (lam <= 1e-10) continue;
+            const inv_lam = 1.0 / lam;
+            const v = res.mode(m);
+            if (dof == 1) {
+                for (0..n) |i| {
+                    const vi = v[i] * inv_lam;
+                    for (i..n) |j| {
+                        cov[i * n + j] += vi * v[j];
+                    }
+                }
+            } else {
+                for (0..n) |i| {
+                    const ix = v[3 * i + 0] * inv_lam;
+                    const iy = v[3 * i + 1] * inv_lam;
+                    const iz = v[3 * i + 2] * inv_lam;
+                    for (i..n) |j| {
+                        cov[i * n + j] += ix * v[3 * j + 0] + iy * v[3 * j + 1] + iz * v[3 * j + 2];
+                    }
                 }
             }
         }
     }
+
+    if (used_device) |ud| ud.* = if (ran_gpu) .metal else .cpu;
 
     const inv_sqrt_diag = try allocator.alloc(f64, n);
     defer allocator.free(inv_sqrt_diag);

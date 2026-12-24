@@ -2,11 +2,16 @@
 
 Clean-room pure-Zig 0.17.1 **Normal Mode Analysis (NMA)** & **sparse symmetric eigenvalue solver** for biomolecular structures, with Lean 4.36.0 formal proofs of core Hessian and projection invariants.
 
-- **Zero external native/Python dependencies** at build or runtime (only [`zbiokit-commons`](https://github.com/N283T/zbiokit-commons) `v0.11.2`).
+- **Zero external native/Python dependencies** at build or runtime (only [`zbiokit-commons`](https://github.com/N283T/zbiokit-commons) `v0.11.2`). On Apple Silicon (`aarch64-macos`), an optional self-contained `dlopen` Apple Metal compute backend compiles embedded MSL shaders at runtime (no Xcode SDK or extra link flags); Linux/x86 builds fall back cleanly to CPU.
 - **Models**: `ANM` (cutoff 15.0 Å), `GNM` (cutoff 10.0 Å), `pfANM` (`γ / r²` spring weight), and `RTB` (Rotations-Translations of Blocks Galerkin projection `Pᵀ H P`).
 - **Solvers**:
   - Dense symmetric Householder tridiagonalization (`tred2`) + implicit-shift QL (`tql2`, Wilkinson shift).
   - Sparse CSR `SparseSym` + thick-restarted Shift-Invert Lanczos with double-CGS full reorthogonalization and Eckart-projected Jacobi-PCG solves.
+- **Apple Metal GPU kernels** (`src/metal.zig`, `src/shaders/nma.metal`, `--device auto|metal|cpu`):
+  - `pfanm_hessian` + `pfanm_hessian_diag`: parallel `O(N²)` `3N×3N` ANM/pfANM Hessian assembly (Kahan-compensated diagonal blocks).
+  - `dense_symv`: simdgroup-per-row threadgroup-tiled symmetric matvec `y = (H + σI)x` for `pfANM` Shift-Invert Lanczos.
+  - `csr_spmv` / `csr_spmv_simd`: sparse CSR matvec `y = (A + σI)x` (1 thread/row for short GNM rows, 1 simdgroup/row for denser ANM rows).
+  - `dccm_accum`: parallel `N×N` raw covariance accumulation (diagonal normalized to exact `1.0` on CPU in FP64).
 - **Analysis**: MSF & theoretical B-factors (Pearson `r` vs experimental), DCCM, Brüschweiler collectivity, per-residue deformation energy, Kabsch-aligned conformational overlap & RMSIP, and multi-model PDB/mmCIF mode animation.
 - **Formats**: `.pdb`, `.cif`/`.mmcif`, `.bcif` (transparently compressed with `.gz`, `.zst`, `.lz4`).
 - **License**: [MIT](LICENSE) (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
@@ -17,10 +22,11 @@ Clean-room pure-Zig 0.17.1 **Normal Mode Analysis (NMA)** & **sparse symmetric e
 zig build -Doptimize=ReleaseFast
 ./zig-out/bin/znma help
 
-# ANM / GNM / pfANM / RTB
+# ANM / GNM / pfANM / RTB (--device auto|metal|cpu supported on all subcommands)
 ./zig-out/bin/znma anm 1ubq.cif.gz --modes 20 --cutoff 15.0 --json
 ./zig-out/bin/znma gnm 1ubq.cif.gz --solver lanczos --modes 20 --cutoff 10.0 --json
-./zig-out/bin/znma anm 1ubq.cif.gz --pfanm --modes 10 --json
+./zig-out/bin/znma anm 4hhb.cif.gz --pfanm --solver lanczos --device metal --modes 10 --json
+./zig-out/bin/znma anm 4hhb.cif.gz --emit-dccm --device auto --json
 ./zig-out/bin/znma rtb 4hhb.cif.gz --block-size 5 --modes 20 --json
 
 # Conformational overlap (e.g. open 4AKE vs closed 1AKE, chain A)
@@ -29,6 +35,52 @@ zig build -Doptimize=ReleaseFast
 # Multi-model mode animation (PDB or mmCIF)
 ./zig-out/bin/znma animate 1crn.cif.gz --mode 1 --frames 20 --amplitude 2.0 --format pdb --out mode1.pdb
 ```
+
+## Apple Metal GPU Acceleration & Benchmarks
+
+Metal runs FP32 kernels with `fastMathEnabled = false` and Kahan compensated summation, while outer Krylov orthogonalization, Rayleigh-Ritz extraction, dense `eigh`, and DCCM diagonal normalization remain in FP64 so eigenspectra stay tight. On non-`aarch64-macos` targets, `metal.enabled` is `false` at comptime and `--device` falls back transparently to CPU.
+
+Measured on **Apple M5 Ultra** (`ReleaseFast`, one-time Metal init + MSL compile: **71.6 ms**):
+
+### Isolated Kernel Microbenchmarks (Warm, Single-Dispatch)
+
+| Kernel | Problem Size | CPU | Metal | Speedup | Max \|Δ\| vs CPU FP64 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `pfanm_hessian` (incl. FP32→FP64 widen) | `N=574` (`dim=1722`) | 1.42 ms | 1.86 ms (`0.68 ms` FP32-only) | 0.76× (2.07× FP32) | `1.37e-7` |
+| `pfanm_hessian` (incl. FP32→FP64 widen) | `N=1000` (`dim=3000`) | 5.75 ms | 4.98 ms (`1.28 ms` FP32-only) | 1.16× (4.49× FP32) | `1.98e-7` |
+| `pfanm_hessian` (incl. FP32→FP64 widen) | `N=1200` (`dim=3600`) | 9.31 ms | 6.73 ms (`1.70 ms` FP32-only) | 1.38× (5.48× FP32) | `2.00e-7` |
+| `pfanm_hessian` (incl. FP32→FP64 widen) | `N=1500` (`dim=4500`) | 15.69 ms | 12.49 ms (`2.74 ms` FP32-only) | 1.26× (5.73× FP32) | `2.83e-7` |
+| `dense_symv` (persistent buffer) | `dim=768` (`N=256`) | 0.307 ms | 0.258 ms | **1.19×** | `1.03e-7` |
+| `dense_symv` (persistent buffer) | `dim=1722` (`N=574`) | 1.641 ms | 0.271 ms | **6.05×** | `1.31e-7` |
+| `dense_symv` (persistent buffer) | `dim=3600` (`N=1200`) | 7.375 ms | 0.327 ms | **22.52×** | `1.83e-7` |
+| `dense_symv` (persistent buffer) | `dim=4500` (`N=1500`) | 11.462 ms | 0.470 ms | **24.38×** | `2.19e-7` |
+| `csr_spmv_simd` (ANM 15 Å, persistent) | `N=574` (`291k nnz`) | 0.124 ms | 0.237 ms | 0.52× | — |
+| `csr_spmv_simd` (ANM 15 Å, persistent) | `N=1200` (`675k nnz`) | 0.290 ms | 0.220 ms | **1.32×** | — |
+| `csr_spmv_simd` (ANM 15 Å, persistent) | `N=1500` (`886k nnz`) | 0.378 ms | 0.255 ms | **1.48×** | — |
+| `dccm_accum` (`k` modes, raw cov) | `N=256, k=20` | 0.247 ms | 0.260 ms | 0.95× | `1.65e-8` |
+| `dccm_accum` (`k` modes, raw cov) | `N=574, k=20` | 1.240 ms | 0.486 ms | **2.55×** | `1.91e-8` |
+| `dccm_accum` (`k` modes, raw cov) | `N=1500, k=20` | 8.309 ms | 1.614 ms | **5.15×** | `1.98e-8` |
+| `dccm_accum` (`k` modes, raw cov) | `N=1500, k=100` | 41.048 ms | 2.301 ms | **17.84×** | `1.97e-8` |
+
+`--device auto` uses these measured crossover thresholds: `N ≥ 800` for dense FP64-widened Hessian build, `dim ≥ 768` for `dense_symv`, `nnz ≥ 500,000` for `csr_spmv`, and `k·N² ≥ 1.5×10⁶` for `dccm_accum`.
+
+### End-to-End CLI Parity & Wall-Clock (CPU vs Metal)
+
+| Case | `max\|Δλ\|` | Subspace RMSIP | DCCM `max\|Δ\|` | CPU Solve | Metal Solve | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `4HHB` ANM dense (`N=574, k=20`) | `7.72e-08` | `1.00000000` | `2.90e-07` | 7273 ms | 6852 ms | CPU `eigh` dominates |
+| `4HHB` pfANM dense (`N=574, k=20`) | `6.95e-09` | `1.00000000` | — | 6923 ms | 6578 ms | CPU `eigh` dominates |
+| `4HHB` GNM lanczos (`N=574, k=20`) | `8.21e-09` | `1.00000000` | `4.86e-05` | 49.1 ms | 2285 ms | `--device metal` forced; dispatch-bound |
+| Synthetic helix `N=1200` GNM lanczos (`k=20`) | `7.39e-09` | `1.00000000` | `6.09e-05` | 104.7 ms | 2710 ms | `--device metal` forced; dispatch-bound |
+| Synthetic helix `N=1500` GNM lanczos (`k=20`) | `5.44e-09` | `1.00000000` | `5.43e-05` | 144.2 ms | 3642 ms | `--device metal` forced; dispatch-bound |
+| Synthetic helix `N=1200` pfANM lanczos (`k=6`) | `2.96e-10` | `1.00000000` | — | 22280 ms | **4538 ms** | **4.91× faster** (`dense_symv`) |
+
+> **Caveats**:
+> - For dense `ANM`/`pfANM` (`--solver dense`), `O(N³)` CPU Householder `tred2`/`tql2` dominates total runtime (~99% at `N=574`), so GPU Hessian construction alone changes wall time only modestly unless paired with `--solver lanczos` or `--emit-dccm`.
+> - For sparse `GNM` (`10 Å` cutoff, ~15 nonzeros/row), forcing `--device metal` executes one Metal command-buffer round-trip per PCG iteration and is ~25–46× *slower* than CPU; `--device auto` keeps sparse GNM on CPU.
+> - `pfANM` with `--solver lanczos` currently still materializes an FP64 CSR matrix for final exact Rayleigh-Ritz polishing; dense `pfANM` memory scales as `O(N²)` (`4500×4500` FP32 = 81 MB, FP64 = 162 MB at `N=1500`).
+> - First GPU call per process incurs ~72 ms one-time `dlopen` + MSL shader compilation overhead.
+> - All-zero-mode/degeneracy caveat: `1lyz` carries degenerate/uniform Cα B-factors in the mmCIF entry (`bfac_r=0.0`).
 
 ## Formal Verification (Lean 4.36.0)
 

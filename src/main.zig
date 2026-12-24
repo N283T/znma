@@ -29,6 +29,7 @@ const usage_text =
     \\
     \\OPTIONS:
     \\  --solver dense|lanczos          Eigensolver (default: dense)
+    \\  --device auto|metal|cpu         Compute backend (default: auto; Metal on Apple Silicon)
     \\  --model anm|pfanm|gnm|rtb       Model override (e.g. --model pfanm with anm)
     \\  --pfanm                         Use parameter-free ANM (gamma / r^2 spring weight)
     \\  --modes K                       Number of lowest non-trivial modes (default: 20; 0=all)
@@ -64,6 +65,7 @@ const CliConfig = struct {
     input1: ?[]const u8 = null,
     input2: ?[]const u8 = null,
     solver: enm.SolverKind = .dense,
+    device: enm.DeviceKind = .auto,
     model_override: ?enm.ModelKind = null,
     pfanm: bool = false,
     n_modes: usize = 20,
@@ -129,6 +131,9 @@ fn parseArgs(args: []const []const u8) CliConfig {
         } else if (std.mem.eql(u8, a, "--solver")) {
             const v = nextVal(args, &i, a);
             cfg.solver = enm.SolverKind.parse(v) orelse fail("invalid --solver '{s}' (dense|lanczos)", .{v});
+        } else if (std.mem.eql(u8, a, "--device")) {
+            const v = nextVal(args, &i, a);
+            cfg.device = enm.DeviceKind.parse(v) orelse fail("invalid --device '{s}' (auto|metal|cpu)", .{v});
         } else if (std.mem.eql(u8, a, "--model")) {
             const v = nextVal(args, &i, a);
             if (std.ascii.eqlIgnoreCase(v, "anm")) {
@@ -247,6 +252,7 @@ fn runSingleModel(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig, base
     var res = enm.solve(allocator, st.coords, .{
         .model = model,
         .solver = cfg.solver,
+        .device = cfg.device,
         .n_modes = cfg.n_modes,
         .cutoff = cfg.cutoff,
         .gamma = cfg.gamma,
@@ -276,10 +282,21 @@ fn runSingleModel(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig, base
     const w = &out.writer;
 
     if (cfg.json) {
+        var dccm_buf: ?[]f64 = null;
+        defer if (dccm_buf) |db| allocator.free(db);
+        var dccm_dev: enm.DeviceKind = .cpu;
+        if (cfg.emit_dccm) {
+            dccm_buf = try analysis.calcDccmWithDevice(allocator, &res, 0, cfg.device, &dccm_dev);
+        }
+
         var jw = jsonl.JsonWriter.init(w);
         try jw.beginObject();
         try jw.fieldString("model", res.model.name());
         try jw.fieldString("solver", res.solver.name());
+        try jw.fieldString("device", res.device_used.name());
+        if (cfg.emit_dccm) {
+            try jw.fieldString("dccm_device", dccm_dev.name());
+        }
         try jw.fieldString("input", path);
         try jw.fieldInt("n_nodes", res.n_nodes);
         try jw.fieldInt("dim", res.dim);
@@ -318,9 +335,7 @@ fn runSingleModel(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig, base
             }
             try jw.endArray();
         }
-        if (cfg.emit_dccm) {
-            const dccm = try analysis.calcDccm(allocator, &res, 0);
-            defer allocator.free(dccm);
+        if (dccm_buf) |dccm| {
             try jw.fieldKey("dccm");
             try jw.beginArray();
             for (0..res.n_nodes) |r| {
@@ -333,8 +348,8 @@ fn runSingleModel(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig, base
         try w.writeByte('\n');
     } else {
         try w.print(
-            "znma {s} ({s}) | nodes={d} dim={d} reduced={d} comps={d} cutoff={d:.2} A | modes={d} | bfactor_r={d:.4} | {d:.2} ms\n",
-            .{ res.model.name(), res.solver.name(), res.n_nodes, res.dim, res.reduced_dim, res.n_components, res.cutoff, res.n_modes, bf.pearson_r, elapsed_ms },
+            "znma {s} ({s}, {s}) | nodes={d} dim={d} reduced={d} comps={d} cutoff={d:.2} A | modes={d} | bfactor_r={d:.4} | {d:.2} ms\n",
+            .{ res.model.name(), res.solver.name(), res.device_used.name(), res.n_nodes, res.dim, res.reduced_dim, res.n_components, res.cutoff, res.n_modes, bf.pearson_r, elapsed_ms },
         );
         try w.writeAll("mode\teigenvalue\tcollectivity\n");
         for (0..res.n_modes) |m| {
@@ -368,6 +383,7 @@ fn runOverlap(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
     var r1 = try enm.solve(allocator, s1.coords, .{
         .model = model,
         .solver = cfg.solver,
+        .device = cfg.device,
         .n_modes = cfg.n_modes,
         .cutoff = cfg.cutoff,
         .gamma = cfg.gamma,
@@ -378,6 +394,7 @@ fn runOverlap(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
     var r2 = try enm.solve(allocator, s2.coords, .{
         .model = model,
         .solver = cfg.solver,
+        .device = cfg.device,
         .n_modes = cfg.n_modes,
         .cutoff = cfg.cutoff,
         .gamma = cfg.gamma,
@@ -411,6 +428,7 @@ fn runOverlap(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
         try jw.fieldString("ref", p1);
         try jw.fieldString("target", p2);
         try jw.fieldString("model", model.name());
+        try jw.fieldString("device", r1.device_used.name());
         try jw.fieldInt("n_nodes", s1.coords.len);
         try jw.fieldInt("n_modes", ov.n_modes);
         try jw.fieldFloat("rmsd", ov.rmsd);
@@ -452,6 +470,7 @@ fn runAnimate(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
     var res = try enm.solve(allocator, st.coords, .{
         .model = model,
         .solver = cfg.solver,
+        .device = cfg.device,
         .n_modes = k_solve,
         .cutoff = cfg.cutoff,
         .gamma = cfg.gamma,
@@ -512,11 +531,12 @@ test "parseArgs parses subcommands and options" {
     try std.testing.expectApproxEqAbs(@as(f64, 14.5), c1.cutoff, 1e-9);
     try std.testing.expect(c1.json);
 
-    const a2 = [_][]const u8{ "znma", "overlap", "4ake.cif.gz", "1ake.cif.gz", "--chain", "A", "--pfanm" };
+    const a2 = [_][]const u8{ "znma", "overlap", "4ake.cif.gz", "1ake.cif.gz", "--chain", "A", "--pfanm", "--device", "metal" };
     const c2 = parseArgs(&a2);
     try std.testing.expectEqual(Command.overlap, c2.cmd);
     try std.testing.expectEqualStrings("4ake.cif.gz", c2.input1.?);
     try std.testing.expectEqualStrings("1ake.cif.gz", c2.input2.?);
     try std.testing.expectEqualStrings("A", c2.chain.?);
     try std.testing.expect(c2.pfanm);
+    try std.testing.expectEqual(enm.DeviceKind.metal, c2.device);
 }

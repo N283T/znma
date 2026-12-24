@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const metal = @import("metal.zig");
 
 pub const Error = error{
     DimensionMismatch,
@@ -568,6 +569,127 @@ pub fn orthonormalizeRows(vecs: []f64, k_in: usize, dim: usize, tol: f64) usize 
 // Shift-Invert Lanczos with Eckart Projection & Full Reorthogonalization
 // ============================================================================
 
+pub const GpuSpMv = struct {
+    ctx: *metal.NmaContext,
+    n: usize,
+    nnz: usize,
+    b_row_ptr: metal.Buffer,
+    b_col_idx: metal.Buffer,
+    b_vals: metal.Buffer,
+    b_x: metal.Buffer,
+    b_y: metal.Buffer,
+
+    pub fn init(ctx: *metal.NmaContext, h: *const SparseSym, diag: *metal.Diag) metal.Error!GpuSpMv {
+        const n = h.n;
+        const nnz = h.nnz();
+        const b_rp = try ctx.dev.bufferUninit((n + 1) * @sizeOf(u32), diag);
+        errdefer b_rp.deinit();
+        const rp_dst = b_rp.slice(u32);
+        for (h.row_ptr, 0..) |v, i| rp_dst[i] = @intCast(v);
+
+        const b_ci = try ctx.dev.bufferUninit(@max(nnz, 1) * @sizeOf(u32), diag);
+        errdefer b_ci.deinit();
+        const ci_dst = b_ci.slice(u32);
+        for (h.col_idx, 0..) |v, i| ci_dst[i] = @intCast(v);
+
+        const b_vals = try ctx.dev.bufferUninit(@max(nnz, 1) * @sizeOf(f32), diag);
+        errdefer b_vals.deinit();
+        const v_dst = b_vals.slice(f32);
+        for (h.values, 0..) |v, i| v_dst[i] = @floatCast(v);
+
+        const b_x = try ctx.dev.bufferUninit(n * @sizeOf(f32), diag);
+        errdefer b_x.deinit();
+        const b_y = try ctx.dev.bufferUninit(n * @sizeOf(f32), diag);
+
+        return .{
+            .ctx = ctx,
+            .n = n,
+            .nnz = nnz,
+            .b_row_ptr = b_rp,
+            .b_col_idx = b_ci,
+            .b_vals = b_vals,
+            .b_x = b_x,
+            .b_y = b_y,
+        };
+    }
+
+    pub fn deinit(self: *GpuSpMv) void {
+        self.b_y.deinit();
+        self.b_x.deinit();
+        self.b_vals.deinit();
+        self.b_col_idx.deinit();
+        self.b_row_ptr.deinit();
+        self.* = undefined;
+    }
+
+    pub fn spmvShifted(self: *GpuSpMv, sigma: f64, x: []const f64, y: []f64) metal.Error!void {
+        const xs = self.b_x.slice(f32);
+        for (x, 0..) |v, i| xs[i] = @floatCast(v);
+        var diag: metal.Diag = .{};
+        try self.ctx.csrSpmvBuf(self.b_row_ptr, self.b_col_idx, self.b_vals, self.b_x, self.b_y, self.n, self.nnz, sigma, &diag);
+        const ys = self.b_y.slice(f32);
+        for (y, 0..) |*dst, i| dst.* = @floatCast(ys[i]);
+    }
+};
+
+pub const GpuDenseSymv = struct {
+    ctx: *metal.NmaContext,
+    dim: usize,
+    b_mat: metal.Buffer,
+    b_x: metal.Buffer,
+    b_y: metal.Buffer,
+    diag_vals: []f64,
+    frob_norm: f64,
+    mean_diag: f64,
+
+    pub fn initFromOwnedHessianBuf(allocator: Allocator, ctx: *metal.NmaContext, b_mat: metal.Buffer, dim: usize, diag: *metal.Diag) Error!GpuDenseSymv {
+        const b_x = ctx.dev.bufferUninit(dim * @sizeOf(f32), diag) catch return error.OutOfMemory;
+        errdefer b_x.deinit();
+        const b_y = ctx.dev.bufferUninit(dim * @sizeOf(f32), diag) catch return error.OutOfMemory;
+        errdefer b_y.deinit();
+        const dvals = try allocator.alloc(f64, dim);
+        const ms = b_mat.slice(f32);
+        var sum_d: f64 = 0.0;
+        var sum_sq: f64 = 0.0;
+        for (0..dim) |r| {
+            const d: f64 = @floatCast(ms[r * dim + r]);
+            dvals[r] = d;
+            sum_d += d;
+            for (0..dim) |c| {
+                const v: f64 = @floatCast(ms[r * dim + c]);
+                sum_sq += v * v;
+            }
+        }
+        return .{
+            .ctx = ctx,
+            .dim = dim,
+            .b_mat = b_mat,
+            .b_x = b_x,
+            .b_y = b_y,
+            .diag_vals = dvals,
+            .frob_norm = @sqrt(sum_sq),
+            .mean_diag = sum_d / @as(f64, @floatFromInt(dim)),
+        };
+    }
+
+    pub fn deinit(self: *GpuDenseSymv, allocator: Allocator) void {
+        allocator.free(self.diag_vals);
+        self.b_y.deinit();
+        self.b_x.deinit();
+        self.b_mat.deinit();
+        self.* = undefined;
+    }
+
+    pub fn spmvShifted(self: *GpuDenseSymv, sigma: f64, x: []const f64, y: []f64) metal.Error!void {
+        const xs = self.b_x.slice(f32);
+        for (x, 0..) |v, i| xs[i] = @floatCast(v);
+        var diag: metal.Diag = .{};
+        try self.ctx.denseSymvBuf(self.b_mat, self.b_x, self.b_y, self.dim, sigma, &diag);
+        const ys = self.b_y.slice(f32);
+        for (y, 0..) |*dst, i| dst.* = @floatCast(ys[i]);
+    }
+};
+
 pub const LanczosOptions = struct {
     /// Number of lowest non-trivial eigenpairs requested.
     n_modes: usize,
@@ -584,6 +706,10 @@ pub const LanczosOptions = struct {
     cg_max_iter: usize = 2500,
     /// PCG relative residual tolerance.
     cg_tol: f64 = 1e-12,
+    /// Optional Metal GPU SpMV accelerator for PCG iterations (FP32 matvec with FP64 outer Krylov).
+    gpu_spmv: ?*GpuSpMv = null,
+    /// Optional Metal GPU dense symmetric matvec accelerator for pfANM Lanczos.
+    gpu_dense: ?*GpuDenseSymv = null,
 };
 
 /// Compute the lowest `opts.n_modes` non-trivial eigenpairs of a symmetric PSD
@@ -608,6 +734,9 @@ pub fn lanczosLowestModes(
     const n_eff = n - n_null;
     const k_want = @min(opts.n_modes, n_eff);
     if (k_want == 0) return error.InvalidParameter;
+
+    const has_gpu_matvec = opts.gpu_spmv != null or opts.gpu_dense != null;
+    const eff_cg_tol = if (has_gpu_matvec) @max(opts.cg_tol, 2e-5) else opts.cg_tol;
 
     const mean_d = @max(h.meanDiag(), 1e-12);
     const sigma = if (opts.shift > 0.0) opts.shift else 1e-3 * mean_d;
@@ -705,8 +834,10 @@ pub fn lanczosLowestModes(
                 cg_z,
                 cg_p,
                 cg_ap,
-                opts.cg_tol,
+                eff_cg_tol,
                 opts.cg_max_iter,
+                opts.gpu_spmv,
+                opts.gpu_dense,
             );
             projectOutBasis(w, null_basis, n_null, n);
 
@@ -915,6 +1046,8 @@ fn solveShiftedPcg(
     ap: []f64,
     tol: f64,
     max_iter: usize,
+    gpu_spmv: ?*GpuSpMv,
+    gpu_dense: ?*GpuDenseSymv,
 ) Error!void {
     const n = h.n;
     @memset(x, 0.0);
@@ -931,7 +1064,13 @@ fn solveShiftedPcg(
 
     const abs_tol = tol * b_norm;
     for (0..max_iter) |_| {
-        h.spmvShifted(sigma, p, ap);
+        if (gpu_dense) |gd| {
+            gd.spmvShifted(sigma, p, ap) catch h.spmvShifted(sigma, p, ap);
+        } else if (gpu_spmv) |gs| {
+            gs.spmvShifted(sigma, p, ap) catch h.spmvShifted(sigma, p, ap);
+        } else {
+            h.spmvShifted(sigma, p, ap);
+        }
         projectOutBasis(ap, null_basis, n_null, n);
         const pap = dot(p, ap);
         if (pap <= 1e-30) break;

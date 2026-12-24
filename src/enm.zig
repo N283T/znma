@@ -11,8 +11,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const commons = @import("zbiokit_commons");
 const linalg = @import("linalg.zig");
+const metal = @import("metal.zig");
 
 pub const Vec3 = commons.geom.Vec3;
+pub const DeviceKind = metal.DeviceKind;
 
 pub const Error = error{
     TooFewNodes,
@@ -99,6 +101,8 @@ pub const NmaResult = struct {
     allocator: Allocator,
     model: ModelKind,
     solver: SolverKind,
+    /// Execution backend actually used (`.metal` if GPU kernels ran, else `.cpu`).
+    device_used: DeviceKind = .cpu,
     n_nodes: usize,
     /// Coordinate dimension per node: 3 for ANM/pfANM/RTB, 1 for GNM.
     dof_per_node: usize,
@@ -698,6 +702,7 @@ pub fn buildRtbHessianDense(
 pub const SolveOptions = struct {
     model: ModelKind = .anm,
     solver: SolverKind = .dense,
+    device: DeviceKind = .auto,
     n_modes: usize = 20,
     cutoff: f64 = -1.0, // <0 uses model default
     gamma: f64 = 1.0,
@@ -725,10 +730,30 @@ pub fn solve(allocator: Allocator, coords: []const Vec3, opts: SolveOptions) Err
 
     switch (opts.solver) {
         .dense => {
+            var device_used: DeviceKind = .cpu;
             const mat = switch (opts.model) {
                 .gnm => try buildGnmDense(allocator, coords, cutoff, opts.gamma),
-                .anm => try buildAnmDense(allocator, coords, cutoff, opts.gamma, false),
-                .pfanm => try buildAnmDense(allocator, coords, cutoff, opts.gamma, true),
+                .anm, .pfanm => blk: {
+                    const is_pfanm = opts.model == .pfanm;
+                    const want_gpu = switch (opts.device) {
+                        .cpu => false,
+                        .metal => metal.enabled,
+                        .auto => metal.enabled and n >= metal.auto_hessian_min_nodes,
+                    };
+                    if (want_gpu) {
+                        var diag: metal.Diag = .{};
+                        if (metal.getSharedContext(&diag)) |ctx| {
+                            const h_gpu = try allocator.alloc(f64, dim * dim);
+                            if (ctx.buildAnmHessian(coords, cutoff, opts.gamma, is_pfanm, h_gpu, &diag)) |_| {
+                                device_used = .metal;
+                                break :blk h_gpu;
+                            } else |_| {
+                                allocator.free(h_gpu);
+                            }
+                        }
+                    }
+                    break :blk try buildAnmDense(allocator, coords, cutoff, opts.gamma, is_pfanm);
+                },
                 .rtb => unreachable,
             };
             defer allocator.free(mat);
@@ -756,6 +781,7 @@ pub fn solve(allocator: Allocator, coords: []const Vec3, opts: SolveOptions) Err
                 .allocator = allocator,
                 .model = opts.model,
                 .solver = .dense,
+                .device_used = device_used,
                 .n_nodes = n,
                 .dof_per_node = dof_per_node,
                 .dim = dim,
@@ -793,11 +819,55 @@ pub fn solve(allocator: Allocator, coords: []const Vec3, opts: SolveOptions) Err
             }
             defer allocator.free(null_buf);
 
+            var device_used: DeviceKind = .cpu;
+            var gpu_spmv_opt: ?linalg.GpuSpMv = null;
+            defer if (gpu_spmv_opt) |*gs| gs.deinit();
+            var gpu_dense_opt: ?linalg.GpuDenseSymv = null;
+            defer if (gpu_dense_opt) |*gd| gd.deinit(allocator);
+
+            var diag: metal.Diag = .{};
+            if (opts.model == .pfanm) {
+                const want_dense_gpu = switch (opts.device) {
+                    .cpu => false,
+                    .metal => metal.enabled,
+                    .auto => metal.enabled and dim >= metal.auto_symv_min_dim,
+                };
+                if (want_dense_gpu) {
+                    if (metal.getSharedContext(&diag)) |ctx| {
+                        if (ctx.buildAnmHessianBufferF32(coords, cutoff, opts.gamma, true, &diag)) |b_mat| {
+                            if (linalg.GpuDenseSymv.initFromOwnedHessianBuf(allocator, ctx, b_mat, dim, &diag)) |gd| {
+                                gpu_dense_opt = gd;
+                                device_used = .metal;
+                            } else |_| {
+                                b_mat.deinit();
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
+            if (gpu_dense_opt == null) {
+                const want_spmv_gpu = switch (opts.device) {
+                    .cpu => false,
+                    .metal => metal.enabled,
+                    .auto => metal.enabled and sp.nnz() >= metal.auto_spmv_min_nnz,
+                };
+                if (want_spmv_gpu) {
+                    if (metal.getSharedContext(&diag)) |ctx| {
+                        if (linalg.GpuSpMv.init(ctx, &sp, &diag)) |gs| {
+                            gpu_spmv_opt = gs;
+                            device_used = .metal;
+                        } else |_| {}
+                    }
+                }
+            }
+
             const k_req = if (opts.n_modes == 0) dim - n_null else @min(opts.n_modes, dim - n_null);
             var eig = try linalg.lanczosLowestModes(allocator, &sp, null_buf, n_null, .{
                 .n_modes = k_req,
                 .shift = opts.lanczos_shift,
                 .tol = opts.lanczos_tol,
+                .gpu_spmv = if (gpu_spmv_opt) |*gs| gs else null,
+                .gpu_dense = if (gpu_dense_opt) |*gd| gd else null,
             });
             errdefer eig.deinit();
 
@@ -807,6 +877,7 @@ pub fn solve(allocator: Allocator, coords: []const Vec3, opts: SolveOptions) Err
                 .allocator = allocator,
                 .model = opts.model,
                 .solver = .lanczos,
+                .device_used = device_used,
                 .n_nodes = n,
                 .dof_per_node = dof_per_node,
                 .dim = dim,
@@ -896,11 +967,30 @@ fn solveRtb(allocator: Allocator, coords: []const Vec3, cutoff: f64, n_component
     }
     const n_null = linalg.orthonormalizeRows(rb_red, rb_full.n_kept, rtb.reduced_dim, 1e-10);
 
+    var device_used: DeviceKind = .cpu;
+    var gpu_spmv_opt: ?linalg.GpuSpMv = null;
+    defer if (gpu_spmv_opt) |*gs| gs.deinit();
+    const want_spmv_gpu = switch (opts.device) {
+        .cpu => false,
+        .metal => metal.enabled,
+        .auto => metal.enabled and sp.nnz() >= metal.auto_spmv_min_nnz,
+    };
+    if (want_spmv_gpu) {
+        var diag: metal.Diag = .{};
+        if (metal.getSharedContext(&diag)) |ctx| {
+            if (linalg.GpuSpMv.init(ctx, &sp, &diag)) |gs| {
+                gpu_spmv_opt = gs;
+                device_used = .metal;
+            } else |_| {}
+        }
+    }
+
     const k_req = if (opts.n_modes == 0) rtb.reduced_dim - n_null else @min(opts.n_modes, rtb.reduced_dim - n_null);
     var eig = try linalg.lanczosLowestModes(allocator, &sp, rb_red[0 .. n_null * rtb.reduced_dim], n_null, .{
         .n_modes = k_req,
         .shift = opts.lanczos_shift,
         .tol = opts.lanczos_tol,
+        .gpu_spmv = if (gpu_spmv_opt) |*gs| gs else null,
     });
     defer eig.deinit();
 
@@ -913,6 +1003,7 @@ fn solveRtb(allocator: Allocator, coords: []const Vec3, cutoff: f64, n_component
         .allocator = allocator,
         .model = .rtb,
         .solver = .lanczos,
+        .device_used = device_used,
         .n_nodes = n,
         .dof_per_node = 3,
         .dim = full_dim,
