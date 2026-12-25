@@ -13,7 +13,7 @@ Verifies:
 5. CSV output schema & numeric parity.
 
 Usage:
-    PDB_MIRROR_DIR=/Users/n283t/pdb/data uv run --with scipy --with numpy scripts/verify_prs_oracle.py
+    PDB_MIRROR_DIR=/path/to/pdb uv run --with scipy --with numpy scripts/verify_prs_oracle.py
 """
 
 from __future__ import annotations
@@ -129,7 +129,11 @@ def numpy_prs_from_modes(
 
 
 def main() -> int:
-    mirror = Path(os.environ.get("PDB_MIRROR_DIR", "/Users/n283t/pdb/data"))
+    mirror_env = os.environ.get("PDB_MIRROR_DIR")
+    if not mirror_env:
+        print("ERROR: PDB_MIRROR_DIR environment variable is required", file=sys.stderr)
+        return 2
+    mirror = Path(mirror_env)
     znma_bin = os.environ.get("ZNMA_BIN", "./zig-out/bin/znma")
     if not Path(znma_bin).exists():
         print(f"ERROR: znma binary not found at {znma_bin}", file=sys.stderr)
