@@ -14,13 +14,13 @@ pub fn build(b: *std.Build) void {
     });
     const commons_mod = commons.module("zbiokit_commons");
 
-    const is_macos_arm64 = target.result.os.tag == .macos and target.result.cpu.arch == .aarch64;
+    const link_libc = (target.result.os.tag == .macos and target.result.cpu.arch == .aarch64) or (target.result.os.tag == .linux and target.result.abi.isGnu());
 
     const lib_mod = b.addModule("znma", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = is_macos_arm64,
+        .link_libc = link_libc,
         .imports = &.{
             .{ .name = "zbiokit_commons", .module = commons_mod },
         },
@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = is_macos_arm64,
+        .link_libc = link_libc,
         .imports = &.{
             .{ .name = "znma", .module = lib_mod },
             .{ .name = "build_options", .module = options.createModule() },

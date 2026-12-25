@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const commons = @import("zbiokit_commons");
 const linalg = @import("linalg.zig");
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 pub const Vec3 = commons.geom.Vec3;
 pub const DeviceKind = metal.DeviceKind;
@@ -735,17 +736,33 @@ pub fn solve(allocator: Allocator, coords: []const Vec3, opts: SolveOptions) Err
                 .gnm => try buildGnmDense(allocator, coords, cutoff, opts.gamma),
                 .anm, .pfanm => blk: {
                     const is_pfanm = opts.model == .pfanm;
-                    const want_gpu = switch (opts.device) {
-                        .cpu => false,
+                    const want_metal = switch (opts.device) {
+                        .cpu, .cuda => false,
                         .metal => metal.enabled,
                         .auto => metal.enabled and n >= metal.auto_hessian_min_nodes,
                     };
-                    if (want_gpu) {
+                    const want_cuda = switch (opts.device) {
+                        .cpu, .metal => false,
+                        .cuda => cuda.enabled,
+                        .auto => !want_metal and cuda.enabled and n >= metal.auto_hessian_min_nodes,
+                    };
+                    if (want_metal) {
                         var diag: metal.Diag = .{};
                         if (metal.getSharedContext(&diag)) |ctx| {
                             const h_gpu = try allocator.alloc(f64, dim * dim);
                             if (ctx.buildAnmHessian(coords, cutoff, opts.gamma, is_pfanm, h_gpu, &diag)) |_| {
                                 device_used = .metal;
+                                break :blk h_gpu;
+                            } else |_| {
+                                allocator.free(h_gpu);
+                            }
+                        }
+                    } else if (want_cuda) {
+                        var diag: cuda.Diag = .{};
+                        if (cuda.getSharedContext(&diag)) |ctx| {
+                            const h_gpu = try allocator.alloc(f64, dim * dim);
+                            if (ctx.buildAnmHessian(coords, cutoff, opts.gamma, is_pfanm, h_gpu, &diag)) |_| {
+                                device_used = .cuda;
                                 break :blk h_gpu;
                             } else |_| {
                                 allocator.free(h_gpu);
@@ -827,12 +844,17 @@ pub fn solve(allocator: Allocator, coords: []const Vec3, opts: SolveOptions) Err
 
             var diag: metal.Diag = .{};
             if (opts.model == .pfanm) {
-                const want_dense_gpu = switch (opts.device) {
-                    .cpu => false,
+                const want_dense_metal = switch (opts.device) {
+                    .cpu, .cuda => false,
                     .metal => metal.enabled,
                     .auto => metal.enabled and dim >= metal.auto_symv_min_dim,
                 };
-                if (want_dense_gpu) {
+                const want_dense_cuda = switch (opts.device) {
+                    .cpu, .metal => false,
+                    .cuda => cuda.enabled,
+                    .auto => !want_dense_metal and cuda.enabled and dim >= metal.auto_symv_min_dim,
+                };
+                if (want_dense_metal) {
                     if (metal.getSharedContext(&diag)) |ctx| {
                         if (ctx.buildAnmHessianBufferF32(coords, cutoff, opts.gamma, true, &diag)) |b_mat| {
                             if (linalg.GpuDenseSymv.initFromOwnedHessianBuf(allocator, ctx, b_mat, dim, &diag)) |gd| {
@@ -843,19 +865,42 @@ pub fn solve(allocator: Allocator, coords: []const Vec3, opts: SolveOptions) Err
                             }
                         } else |_| {}
                     }
+                } else if (want_dense_cuda) {
+                    if (cuda.getSharedContext(&diag)) |ctx| {
+                        if (ctx.buildAnmHessianBufferF32(coords, cutoff, opts.gamma, true, &diag)) |b_mat| {
+                            if (linalg.GpuDenseSymv.initFromOwnedCudaHessianBuf(allocator, ctx, b_mat, dim, &diag)) |gd| {
+                                gpu_dense_opt = gd;
+                                device_used = .cuda;
+                            } else |_| {
+                                b_mat.deinit();
+                            }
+                        } else |_| {}
+                    }
                 }
             }
             if (gpu_dense_opt == null) {
-                const want_spmv_gpu = switch (opts.device) {
-                    .cpu => false,
+                const want_spmv_metal = switch (opts.device) {
+                    .cpu, .cuda => false,
                     .metal => metal.enabled,
                     .auto => metal.enabled and sp.nnz() >= metal.auto_spmv_min_nnz,
                 };
-                if (want_spmv_gpu) {
+                const want_spmv_cuda = switch (opts.device) {
+                    .cpu, .metal => false,
+                    .cuda => cuda.enabled,
+                    .auto => !want_spmv_metal and cuda.enabled and sp.nnz() >= metal.auto_spmv_min_nnz,
+                };
+                if (want_spmv_metal) {
                     if (metal.getSharedContext(&diag)) |ctx| {
                         if (linalg.GpuSpMv.init(ctx, &sp, &diag)) |gs| {
                             gpu_spmv_opt = gs;
                             device_used = .metal;
+                        } else |_| {}
+                    }
+                } else if (want_spmv_cuda) {
+                    if (cuda.getSharedContext(&diag)) |ctx| {
+                        if (linalg.GpuSpMv.initCuda(ctx, &sp, &diag)) |gs| {
+                            gpu_spmv_opt = gs;
+                            device_used = .cuda;
                         } else |_| {}
                     }
                 }
@@ -970,17 +1015,30 @@ fn solveRtb(allocator: Allocator, coords: []const Vec3, cutoff: f64, n_component
     var device_used: DeviceKind = .cpu;
     var gpu_spmv_opt: ?linalg.GpuSpMv = null;
     defer if (gpu_spmv_opt) |*gs| gs.deinit();
-    const want_spmv_gpu = switch (opts.device) {
-        .cpu => false,
+    const want_spmv_metal = switch (opts.device) {
+        .cpu, .cuda => false,
         .metal => metal.enabled,
         .auto => metal.enabled and sp.nnz() >= metal.auto_spmv_min_nnz,
     };
-    if (want_spmv_gpu) {
+    const want_spmv_cuda = switch (opts.device) {
+        .cpu, .metal => false,
+        .cuda => cuda.enabled,
+        .auto => !want_spmv_metal and cuda.enabled and sp.nnz() >= metal.auto_spmv_min_nnz,
+    };
+    if (want_spmv_metal) {
         var diag: metal.Diag = .{};
         if (metal.getSharedContext(&diag)) |ctx| {
             if (linalg.GpuSpMv.init(ctx, &sp, &diag)) |gs| {
                 gpu_spmv_opt = gs;
                 device_used = .metal;
+            } else |_| {}
+        }
+    } else if (want_spmv_cuda) {
+        var diag: cuda.Diag = .{};
+        if (cuda.getSharedContext(&diag)) |ctx| {
+            if (linalg.GpuSpMv.initCuda(ctx, &sp, &diag)) |gs| {
+                gpu_spmv_opt = gs;
+                device_used = .cuda;
             } else |_| {}
         }
     }
