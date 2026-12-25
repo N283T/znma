@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 pub const Error = error{
     DimensionMismatch,
@@ -569,15 +570,33 @@ pub fn orthonormalizeRows(vecs: []f64, k_in: usize, dim: usize, tol: f64) usize 
 // Shift-Invert Lanczos with Eckart Projection & Full Reorthogonalization
 // ============================================================================
 
-pub const GpuSpMv = struct {
-    ctx: *metal.NmaContext,
-    n: usize,
-    nnz: usize,
-    b_row_ptr: metal.Buffer,
-    b_col_idx: metal.Buffer,
-    b_vals: metal.Buffer,
-    b_x: metal.Buffer,
-    b_y: metal.Buffer,
+pub const GpuSpMv = union(enum) {
+    metal: MetalSpMv,
+    cuda: CudaSpMv,
+
+    pub const MetalSpMv = struct {
+        ctx: *metal.NmaContext,
+        n: usize,
+        nnz: usize,
+        b_row_ptr: metal.Buffer,
+        b_col_idx: metal.Buffer,
+        b_vals: metal.Buffer,
+        b_x: metal.Buffer,
+        b_y: metal.Buffer,
+    };
+
+    pub const CudaSpMv = struct {
+        ctx: *cuda.NmaContext,
+        n: usize,
+        nnz: usize,
+        b_row_ptr: cuda.Buffer,
+        b_col_idx: cuda.Buffer,
+        b_vals: cuda.Buffer,
+        b_x: cuda.Buffer,
+        b_y: cuda.Buffer,
+        h_x: []f32,
+        h_y: []f32,
+    };
 
     pub fn init(ctx: *metal.NmaContext, h: *const SparseSym, diag: *metal.Diag) metal.Error!GpuSpMv {
         const n = h.n;
@@ -601,7 +620,7 @@ pub const GpuSpMv = struct {
         errdefer b_x.deinit();
         const b_y = try ctx.dev.bufferUninit(n * @sizeOf(f32), diag);
 
-        return .{
+        return .{ .metal = .{
             .ctx = ctx,
             .n = n,
             .nnz = nnz,
@@ -610,37 +629,133 @@ pub const GpuSpMv = struct {
             .b_vals = b_vals,
             .b_x = b_x,
             .b_y = b_y,
-        };
+        } };
+    }
+
+    pub fn initCuda(ctx: *cuda.NmaContext, h: *const SparseSym, diag: *cuda.Diag) cuda.Error!GpuSpMv {
+        const n = h.n;
+        const nnz = h.nnz();
+        const gpa = std.heap.smp_allocator;
+        try ctx.makeCurrent(diag);
+
+        const h_rp = gpa.alloc(u32, n + 1) catch return error.GpuOutOfMemory;
+        defer gpa.free(h_rp);
+        for (h.row_ptr, 0..) |v, i| h_rp[i] = @intCast(v);
+
+        const h_ci = gpa.alloc(u32, @max(nnz, 1)) catch return error.GpuOutOfMemory;
+        defer gpa.free(h_ci);
+        for (h.col_idx, 0..) |v, i| h_ci[i] = @intCast(v);
+
+        const h_vals = gpa.alloc(f32, @max(nnz, 1)) catch return error.GpuOutOfMemory;
+        defer gpa.free(h_vals);
+        for (h.values, 0..) |v, i| h_vals[i] = @floatCast(v);
+
+        const b_rp = try ctx.allocBuffer((n + 1) * @sizeOf(u32), diag);
+        errdefer b_rp.deinit();
+        const b_ci = try ctx.allocBuffer(@max(nnz, 1) * @sizeOf(u32), diag);
+        errdefer b_ci.deinit();
+        const b_vals = try ctx.allocBuffer(@max(nnz, 1) * @sizeOf(f32), diag);
+        errdefer b_vals.deinit();
+        const b_x = try ctx.allocBuffer(n * @sizeOf(f32), diag);
+        errdefer b_x.deinit();
+        const b_y = try ctx.allocBuffer(n * @sizeOf(f32), diag);
+        errdefer b_y.deinit();
+
+        try ctx.uploadBytes(b_rp, std.mem.sliceAsBytes(h_rp), diag);
+        if (nnz > 0) {
+            try ctx.uploadBytes(b_ci, std.mem.sliceAsBytes(h_ci[0..nnz]), diag);
+            try ctx.uploadBytes(b_vals, std.mem.sliceAsBytes(h_vals[0..nnz]), diag);
+        }
+        try ctx.sync(diag);
+
+        const h_x = gpa.alloc(f32, n) catch return error.GpuOutOfMemory;
+        errdefer gpa.free(h_x);
+        const h_y = gpa.alloc(f32, n) catch return error.GpuOutOfMemory;
+
+        return .{ .cuda = .{
+            .ctx = ctx,
+            .n = n,
+            .nnz = nnz,
+            .b_row_ptr = b_rp,
+            .b_col_idx = b_ci,
+            .b_vals = b_vals,
+            .b_x = b_x,
+            .b_y = b_y,
+            .h_x = h_x,
+            .h_y = h_y,
+        } };
     }
 
     pub fn deinit(self: *GpuSpMv) void {
-        self.b_y.deinit();
-        self.b_x.deinit();
-        self.b_vals.deinit();
-        self.b_col_idx.deinit();
-        self.b_row_ptr.deinit();
+        switch (self.*) {
+            .metal => |*m| {
+                m.b_y.deinit();
+                m.b_x.deinit();
+                m.b_vals.deinit();
+                m.b_col_idx.deinit();
+                m.b_row_ptr.deinit();
+            },
+            .cuda => |*c| {
+                const gpa = std.heap.smp_allocator;
+                gpa.free(c.h_y);
+                gpa.free(c.h_x);
+                c.b_y.deinit();
+                c.b_x.deinit();
+                c.b_vals.deinit();
+                c.b_col_idx.deinit();
+                c.b_row_ptr.deinit();
+            },
+        }
         self.* = undefined;
     }
 
-    pub fn spmvShifted(self: *GpuSpMv, sigma: f64, x: []const f64, y: []f64) metal.Error!void {
-        const xs = self.b_x.slice(f32);
-        for (x, 0..) |v, i| xs[i] = @floatCast(v);
-        var diag: metal.Diag = .{};
-        try self.ctx.csrSpmvBuf(self.b_row_ptr, self.b_col_idx, self.b_vals, self.b_x, self.b_y, self.n, self.nnz, sigma, &diag);
-        const ys = self.b_y.slice(f32);
-        for (y, 0..) |*dst, i| dst.* = @floatCast(ys[i]);
+    pub fn spmvShifted(self: *GpuSpMv, sigma: f64, x: []const f64, y: []f64) (metal.Error || cuda.Error)!void {
+        switch (self.*) {
+            .metal => |*m| {
+                const xs = m.b_x.slice(f32);
+                for (x, 0..) |v, i| xs[i] = @floatCast(v);
+                var diag: metal.Diag = .{};
+                try m.ctx.csrSpmvBuf(m.b_row_ptr, m.b_col_idx, m.b_vals, m.b_x, m.b_y, m.n, m.nnz, sigma, &diag);
+                const ys = m.b_y.slice(f32);
+                for (y, 0..) |*dst, i| dst.* = @floatCast(ys[i]);
+            },
+            .cuda => |*c| {
+                for (x, 0..) |v, i| c.h_x[i] = @floatCast(v);
+                var diag: cuda.Diag = .{};
+                try c.ctx.makeCurrent(&diag);
+                try c.ctx.uploadBytes(c.b_x, std.mem.sliceAsBytes(c.h_x), &diag);
+                try c.ctx.csrSpmvBuf(c.b_row_ptr, c.b_col_idx, c.b_vals, c.b_x, c.b_y, c.n, c.nnz, sigma, &diag);
+                try c.ctx.downloadBytes(std.mem.sliceAsBytes(c.h_y), c.b_y, &diag);
+                try c.ctx.sync(&diag);
+                for (y, 0..) |*dst, i| dst.* = @floatCast(c.h_y[i]);
+            },
+        }
     }
 };
 
 pub const GpuDenseSymv = struct {
-    ctx: *metal.NmaContext,
+    backend: Backend,
     dim: usize,
-    b_mat: metal.Buffer,
-    b_x: metal.Buffer,
-    b_y: metal.Buffer,
     diag_vals: []f64,
     frob_norm: f64,
     mean_diag: f64,
+
+    pub const Backend = union(enum) {
+        metal: struct {
+            ctx: *metal.NmaContext,
+            b_mat: metal.Buffer,
+            b_x: metal.Buffer,
+            b_y: metal.Buffer,
+        },
+        cuda: struct {
+            ctx: *cuda.NmaContext,
+            b_mat: cuda.Buffer,
+            b_x: cuda.Buffer,
+            b_y: cuda.Buffer,
+            h_x: []f32,
+            h_y: []f32,
+        },
+    };
 
     pub fn initFromOwnedHessianBuf(allocator: Allocator, ctx: *metal.NmaContext, b_mat: metal.Buffer, dim: usize, diag: *metal.Diag) Error!GpuDenseSymv {
         const b_x = ctx.dev.bufferUninit(dim * @sizeOf(f32), diag) catch return error.OutOfMemory;
@@ -661,11 +776,55 @@ pub const GpuDenseSymv = struct {
             }
         }
         return .{
-            .ctx = ctx,
+            .backend = .{ .metal = .{
+                .ctx = ctx,
+                .b_mat = b_mat,
+                .b_x = b_x,
+                .b_y = b_y,
+            } },
             .dim = dim,
-            .b_mat = b_mat,
-            .b_x = b_x,
-            .b_y = b_y,
+            .diag_vals = dvals,
+            .frob_norm = @sqrt(sum_sq),
+            .mean_diag = sum_d / @as(f64, @floatFromInt(dim)),
+        };
+    }
+
+    pub fn initFromOwnedCudaHessianBuf(allocator: Allocator, ctx: *cuda.NmaContext, b_mat: cuda.Buffer, dim: usize, diag: *cuda.Diag) Error!GpuDenseSymv {
+        const b_x = ctx.allocBuffer(dim * @sizeOf(f32), diag) catch return error.OutOfMemory;
+        errdefer b_x.deinit();
+        const b_y = ctx.allocBuffer(dim * @sizeOf(f32), diag) catch return error.OutOfMemory;
+        errdefer b_y.deinit();
+        const h_x = try allocator.alloc(f32, dim);
+        errdefer allocator.free(h_x);
+        const h_y = try allocator.alloc(f32, dim);
+        errdefer allocator.free(h_y);
+        const h_mat = try allocator.alloc(f32, dim * dim);
+        defer allocator.free(h_mat);
+        ctx.downloadBytes(std.mem.sliceAsBytes(h_mat), b_mat, diag) catch return error.OutOfMemory;
+        ctx.sync(diag) catch return error.OutOfMemory;
+
+        const dvals = try allocator.alloc(f64, dim);
+        var sum_d: f64 = 0.0;
+        var sum_sq: f64 = 0.0;
+        for (0..dim) |r| {
+            const d: f64 = @floatCast(h_mat[r * dim + r]);
+            dvals[r] = d;
+            sum_d += d;
+            for (0..dim) |c| {
+                const v: f64 = @floatCast(h_mat[r * dim + c]);
+                sum_sq += v * v;
+            }
+        }
+        return .{
+            .backend = .{ .cuda = .{
+                .ctx = ctx,
+                .b_mat = b_mat,
+                .b_x = b_x,
+                .b_y = b_y,
+                .h_x = h_x,
+                .h_y = h_y,
+            } },
+            .dim = dim,
             .diag_vals = dvals,
             .frob_norm = @sqrt(sum_sq),
             .mean_diag = sum_d / @as(f64, @floatFromInt(dim)),
@@ -674,19 +833,44 @@ pub const GpuDenseSymv = struct {
 
     pub fn deinit(self: *GpuDenseSymv, allocator: Allocator) void {
         allocator.free(self.diag_vals);
-        self.b_y.deinit();
-        self.b_x.deinit();
-        self.b_mat.deinit();
+        switch (self.backend) {
+            .metal => |*m| {
+                m.b_y.deinit();
+                m.b_x.deinit();
+                m.b_mat.deinit();
+            },
+            .cuda => |*c| {
+                allocator.free(c.h_y);
+                allocator.free(c.h_x);
+                c.b_y.deinit();
+                c.b_x.deinit();
+                c.b_mat.deinit();
+            },
+        }
         self.* = undefined;
     }
 
-    pub fn spmvShifted(self: *GpuDenseSymv, sigma: f64, x: []const f64, y: []f64) metal.Error!void {
-        const xs = self.b_x.slice(f32);
-        for (x, 0..) |v, i| xs[i] = @floatCast(v);
-        var diag: metal.Diag = .{};
-        try self.ctx.denseSymvBuf(self.b_mat, self.b_x, self.b_y, self.dim, sigma, &diag);
-        const ys = self.b_y.slice(f32);
-        for (y, 0..) |*dst, i| dst.* = @floatCast(ys[i]);
+    pub fn spmvShifted(self: *GpuDenseSymv, sigma: f64, x: []const f64, y: []f64) (metal.Error || cuda.Error)!void {
+        switch (self.backend) {
+            .metal => |*m| {
+                const xs = m.b_x.slice(f32);
+                for (x, 0..) |v, i| xs[i] = @floatCast(v);
+                var diag: metal.Diag = .{};
+                try m.ctx.denseSymvBuf(m.b_mat, m.b_x, m.b_y, self.dim, sigma, &diag);
+                const ys = m.b_y.slice(f32);
+                for (y, 0..) |*dst, i| dst.* = @floatCast(ys[i]);
+            },
+            .cuda => |*c| {
+                for (x, 0..) |v, i| c.h_x[i] = @floatCast(v);
+                var diag: cuda.Diag = .{};
+                try c.ctx.makeCurrent(&diag);
+                try c.ctx.uploadBytes(c.b_x, std.mem.sliceAsBytes(c.h_x), &diag);
+                try c.ctx.denseSymvBuf(c.b_mat, c.b_x, c.b_y, self.dim, sigma, &diag);
+                try c.ctx.downloadBytes(std.mem.sliceAsBytes(c.h_y), c.b_y, &diag);
+                try c.ctx.sync(&diag);
+                for (y, 0..) |*dst, i| dst.* = @floatCast(c.h_y[i]);
+            },
+        }
     }
 };
 

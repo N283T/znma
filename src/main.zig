@@ -29,7 +29,7 @@ const usage_text =
     \\
     \\OPTIONS:
     \\  --solver dense|lanczos          Eigensolver (default: dense)
-    \\  --device auto|metal|cpu         Compute backend (default: auto; Metal on Apple Silicon)
+    \\  --device auto|cuda|metal|cpu    Compute backend (default: auto)
     \\  --model anm|pfanm|gnm|rtb       Model override (e.g. --model pfanm with anm)
     \\  --pfanm                         Use parameter-free ANM (gamma / r^2 spring weight)
     \\  --modes K                       Number of lowest non-trivial modes (default: 20; 0=all)
@@ -133,7 +133,7 @@ fn parseArgs(args: []const []const u8) CliConfig {
             cfg.solver = enm.SolverKind.parse(v) orelse fail("invalid --solver '{s}' (dense|lanczos)", .{v});
         } else if (std.mem.eql(u8, a, "--device")) {
             const v = nextVal(args, &i, a);
-            cfg.device = enm.DeviceKind.parse(v) orelse fail("invalid --device '{s}' (auto|metal|cpu)", .{v});
+            cfg.device = enm.DeviceKind.parse(v) orelse fail("invalid --device '{s}' (auto|cuda|metal|cpu)", .{v});
         } else if (std.mem.eql(u8, a, "--model")) {
             const v = nextVal(args, &i, a);
             if (std.ascii.eqlIgnoreCase(v, "anm")) {

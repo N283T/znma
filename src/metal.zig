@@ -14,15 +14,18 @@ pub const enabled = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
 pub const nma_shader_source: [:0]const u8 = @embedFile("shaders/nma.metal");
 
-/// Execution device selection for `--device auto|metal|cpu`.
+/// Execution device selection for `--device auto|cuda|metal|cpu`.
 pub const DeviceKind = enum {
     auto,
     metal,
+    cuda,
     cpu,
 
     pub fn parse(s: []const u8) ?DeviceKind {
         if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
-        if (std.ascii.eqlIgnoreCase(s, "metal") or std.ascii.eqlIgnoreCase(s, "gpu")) return .metal;
+        if (std.ascii.eqlIgnoreCase(s, "metal")) return .metal;
+        if (std.ascii.eqlIgnoreCase(s, "cuda")) return .cuda;
+        if (std.ascii.eqlIgnoreCase(s, "gpu")) return if (enabled) .metal else .cuda;
         if (std.ascii.eqlIgnoreCase(s, "cpu")) return .cpu;
         return null;
     }
@@ -31,6 +34,7 @@ pub const DeviceKind = enum {
         return switch (self) {
             .auto => "auto",
             .metal => "metal",
+            .cuda => "cuda",
             .cpu => "cpu",
         };
     }

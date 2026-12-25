@@ -12,6 +12,7 @@ const commons = @import("zbiokit_commons");
 const enm = @import("enm.zig");
 const linalg = @import("linalg.zig");
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 pub const Vec3 = commons.geom.Vec3;
 
@@ -146,14 +147,19 @@ pub fn calcDccmWithDevice(
 
     const k = @min(if (n_modes_use == 0) res.n_modes else n_modes_use, res.n_modes);
     const dof = res.dof_per_node;
-    var ran_gpu = false;
+    var ran_dev: metal.DeviceKind = .cpu;
 
-    const want_gpu = switch (device) {
-        .cpu => false,
+    const want_metal = switch (device) {
+        .cpu, .cuda => false,
         .metal => metal.enabled,
         .auto => metal.enabled and (k * n * n >= metal.auto_dccm_min_work),
     };
-    if (want_gpu and k > 0) {
+    const want_cuda = switch (device) {
+        .cpu, .metal => false,
+        .cuda => cuda.enabled,
+        .auto => !want_metal and cuda.enabled and (k * n * n >= metal.auto_dccm_min_work),
+    };
+    if (want_metal and k > 0) {
         var diag: metal.Diag = .{};
         if (metal.getSharedContext(&diag)) |ctx| {
             const weights = try allocator.alloc(f64, k);
@@ -163,14 +169,29 @@ pub fn calcDccmWithDevice(
                 weights[m] = if (lam > 1e-10) 1.0 / lam else 0.0;
             }
             if (ctx.dccmAccum(res.eigenvectors, weights, n, k, dof, cov, &diag)) |_| {
-                ran_gpu = true;
+                ran_dev = .metal;
+            } else |_| {
+                @memset(cov, 0.0);
+            }
+        }
+    } else if (want_cuda and k > 0) {
+        var diag: cuda.Diag = .{};
+        if (cuda.getSharedContext(&diag)) |ctx| {
+            const weights = try allocator.alloc(f64, k);
+            defer allocator.free(weights);
+            for (0..k) |m| {
+                const lam = res.eigenvalues[m];
+                weights[m] = if (lam > 1e-10) 1.0 / lam else 0.0;
+            }
+            if (ctx.dccmAccum(res.eigenvectors, weights, n, k, dof, cov, &diag)) |_| {
+                ran_dev = .cuda;
             } else |_| {
                 @memset(cov, 0.0);
             }
         }
     }
 
-    if (!ran_gpu) {
+    if (ran_dev == .cpu) {
         for (0..k) |m| {
             const lam = res.eigenvalues[m];
             if (lam <= 1e-10) continue;
@@ -196,7 +217,7 @@ pub fn calcDccmWithDevice(
         }
     }
 
-    if (used_device) |ud| ud.* = if (ran_gpu) .metal else .cpu;
+    if (used_device) |ud| ud.* = ran_dev;
 
     const inv_sqrt_diag = try allocator.alloc(f64, n);
     defer allocator.free(inv_sqrt_diag);
