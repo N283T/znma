@@ -14,7 +14,7 @@ Clean-room pure-Zig 0.17.1 **Normal Mode Analysis (NMA)** & **sparse symmetric e
   - `dense_symv`: simdgroup-per-row threadgroup-tiled symmetric matvec `y = (H + σI)x` for `pfANM` Shift-Invert Lanczos.
   - `csr_spmv` / `csr_spmv_simd`: sparse CSR matvec `y = (A + σI)x` (1 thread/row for short GNM rows, 1 simdgroup/row for denser ANM rows).
   - `dccm_accum`: parallel `N×N` raw covariance accumulation (diagonal normalized to exact `1.0` on CPU in FP64).
-- **Analysis**: MSF & theoretical B-factors (Pearson `r` vs experimental), DCCM, Brüschweiler collectivity, per-residue deformation energy, Kabsch-aligned conformational overlap & RMSIP, and multi-model PDB/mmCIF mode animation.
+- **Analysis**: MSF & theoretical B-factors (Pearson `r` vs experimental), DCCM, Perturbation Response Scanning / Linear Response Theory (PRS/LRT effectiveness, sensitivity, site-pair allosteric coupling, mechanical compliance), rigid-residue all-atom mode lifting, Brüschweiler collectivity, per-residue deformation energy, Kabsch-aligned conformational overlap & RMSIP, and multi-model PDB/mmCIF mode animation.
 - **Formats**: `.pdb`, `.cif`/`.mmcif`, `.bcif` (transparently compressed with `.gz`, `.zst`, `.lz4`).
 - **License**: [MIT](LICENSE) (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -36,6 +36,10 @@ zig build -Doptimize=ReleaseFast
 
 # Multi-model mode animation (PDB or mmCIF)
 ./zig-out/bin/znma animate 1crn.cif.gz --mode 1 --frames 20 --amplitude 2.0 --format pdb --out mode1.pdb
+
+# Perturbation Response Scanning (PRS / LRT effectiveness, sensitivity & compliance)
+./zig-out/bin/znma prs 1ubq.cif.gz --pfanm --modes 20 --prs-norm prody --json
+./zig-out/bin/znma prs 1ubq.cif.gz --modes 20 --csv --out prs_1ubq.csv
 ```
 
 ## Apple Metal GPU Acceleration & Benchmarks
@@ -94,8 +98,15 @@ Measured on **Apple M5 Ultra** (`ReleaseFast`, one-time Metal init + MSL compile
 5. RTB Galerkin projection `Pᵀ H P` preserves symmetry, PSD, and block-recentered global rigid-body modes.
 6. Rayleigh quotient and eigenvalue non-negativity for PSD matrices.
 
+[`proofs/PrsSoundness.lean`](proofs/PrsSoundness.lean) additionally proves (pure Lean 4.36.0, zero Mathlib, zero `sorry`, standard axioms only):
+1. Low-rank LRT covariance `C = ∑ (1/λ_m) u_m u_mᵀ` symmetry & PSD.
+2. `3×3` block transpose symmetry `C_ji = C_ijᵀ` and exact identity `tr(C_ii) = MSF_i ≥ 0`.
+3. Isotropic unit-force PRS response symmetry & non-negativity (`R_ij = R_ji ≥ 0`) and site-pair allosteric coupling symmetry (`couple(A, B) = couple(B, A)`).
+4. Exact intra-residue distance preservation (`‖x'_i − x'_j‖² = ‖x_i − x_j‖²`) under rigid-residue translation and proper orthogonal frame rotation lifting.
+
 ```bash
 lean proofs/NmaSoundness.lean
+lean proofs/PrsSoundness.lean
 ```
 
 ## Oracle Verification (ProDy / SciPy / NumPy)
@@ -129,4 +140,5 @@ zig fmt --check src/ build.zig
 zig build test --summary all
 zig build -Doptimize=ReleaseFast
 lean proofs/NmaSoundness.lean
+lean proofs/PrsSoundness.lean
 ```

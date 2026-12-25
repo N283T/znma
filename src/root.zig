@@ -5,6 +5,7 @@ pub const cuda = @import("cuda.zig");
 pub const linalg = @import("linalg.zig");
 pub const enm = @import("enm.zig");
 pub const analysis = @import("analysis.zig");
+pub const prs = @import("prs.zig");
 pub const io_struct = @import("io_struct.zig");
 
 test {
@@ -13,5 +14,6 @@ test {
     _ = linalg;
     _ = enm;
     _ = analysis;
+    _ = prs;
     _ = io_struct;
 }

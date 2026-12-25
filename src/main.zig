@@ -7,6 +7,7 @@ const jsonl = commons.io.jsonl;
 const linalg = znma.linalg;
 const enm = znma.enm;
 const analysis = znma.analysis;
+const prs = znma.prs;
 const io_struct = znma.io_struct;
 
 const usage_text =
@@ -19,6 +20,7 @@ const usage_text =
     \\  anm <input>                     Anisotropic Network Model (default cutoff 15.0 A)
     \\  gnm <input>                     Gaussian Network Model (default cutoff 10.0 A)
     \\  rtb <input>                     Rotations-Translations of Blocks ENM
+    \\  prs <input>                     Perturbation Response Scanning (LRT effectiveness & sensitivity)
     \\  overlap <ref> <target>          Conformational overlap & RMSIP between two structures
     \\  animate <input>                 Write multi-model PDB/mmCIF animation along a mode
     \\  version                         Print version
@@ -30,20 +32,24 @@ const usage_text =
     \\OPTIONS:
     \\  --solver dense|lanczos          Eigensolver (default: dense)
     \\  --device auto|cuda|metal|cpu    Compute backend (default: auto)
-    \\  --model anm|pfanm|gnm|rtb       Model override (e.g. --model pfanm with anm)
+    \\  --model anm|pfanm|gnm|rtb       Model override (e.g. --model pfanm with anm/prs)
     \\  --pfanm                         Use parameter-free ANM (gamma / r^2 spring weight)
     \\  --modes K                       Number of lowest non-trivial modes (default: 20; 0=all)
     \\  --cutoff R                      Contact cutoff in Angstrom (0=all-pairs for pfanm)
     \\  --gamma G                       Spring constant (default: 1.0)
     \\  --block-size N                  Residues per RTB block (default: 5)
     \\  --chain ID                      Filter to a single chain ID
+    \\  --threads N                     CPU threads for PRS computation (default: 0=auto)
+    \\  --prs-norm prody|rmsd|none      PRS normalization mode (default: prody)
     \\  --mode M                        1-based mode index for animate (default: 1)
     \\  --frames N                      Number of frames for animate (default: 20)
     \\  --amplitude A                   Peak RMSD displacement in Angstrom (default: 2.0)
     \\  --format pdb|cif                Output format for animate (default: pdb)
     \\  --emit-vectors                  Include eigenvectors in JSON output
     \\  --emit-dccm                     Include N x N DCCM matrix in JSON output
+    \\  --emit-matrix                   Include N x N raw response & PRS matrices in prs JSON output
     \\  --json                          Emit machine-readable JSON
+    \\  --csv                           Emit CSV table (for prs)
     \\  --out PATH                      Write output to PATH instead of stdout
     \\  -h, --help                      Show help
     \\  -V, --version                   Show version
@@ -54,6 +60,7 @@ const Command = enum {
     anm,
     gnm,
     rtb,
+    prs,
     overlap,
     animate,
     version,
@@ -73,13 +80,17 @@ const CliConfig = struct {
     gamma: f64 = 1.0,
     block_size: usize = 5,
     chain: ?[]const u8 = null,
+    n_threads: usize = 0,
+    prs_norm: prs.Normalization = .row_prody,
     mode_idx_1based: usize = 1,
     n_frames: usize = 20,
     amplitude: f64 = 2.0,
     anim_fmt: AnimFormat = .pdb,
     emit_vectors: bool = false,
     emit_dccm: bool = false,
+    emit_matrix: bool = false,
     json: bool = false,
+    csv: bool = false,
     out_path: ?[]const u8 = null,
 };
 
@@ -101,6 +112,8 @@ fn parseArgs(args: []const []const u8) CliConfig {
         cfg.cmd = .gnm;
     } else if (std.mem.eql(u8, first, "rtb")) {
         cfg.cmd = .rtb;
+    } else if (std.mem.eql(u8, first, "prs")) {
+        cfg.cmd = .prs;
     } else if (std.mem.eql(u8, first, "overlap")) {
         cfg.cmd = .overlap;
     } else if (std.mem.eql(u8, first, "animate")) {
@@ -164,6 +177,12 @@ fn parseArgs(args: []const []const u8) CliConfig {
             if (cfg.block_size == 0) fail("--block-size must be >= 1", .{});
         } else if (std.mem.eql(u8, a, "--chain")) {
             cfg.chain = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--threads") or std.mem.eql(u8, a, "-t")) {
+            const v = nextVal(args, &i, a);
+            cfg.n_threads = std.fmt.parseInt(usize, v, 10) catch fail("invalid --threads '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--prs-norm")) {
+            const v = nextVal(args, &i, a);
+            cfg.prs_norm = prs.Normalization.parse(v) orelse fail("invalid --prs-norm '{s}' (prody|rmsd|none)", .{v});
         } else if (std.mem.eql(u8, a, "--mode")) {
             const v = nextVal(args, &i, a);
             cfg.mode_idx_1based = std.fmt.parseInt(usize, v, 10) catch fail("invalid --mode '{s}'", .{v});
@@ -188,8 +207,12 @@ fn parseArgs(args: []const []const u8) CliConfig {
             cfg.emit_vectors = true;
         } else if (std.mem.eql(u8, a, "--emit-dccm")) {
             cfg.emit_dccm = true;
+        } else if (std.mem.eql(u8, a, "--emit-matrix")) {
+            cfg.emit_matrix = true;
         } else if (std.mem.eql(u8, a, "--json")) {
             cfg.json = true;
+        } else if (std.mem.eql(u8, a, "--csv")) {
+            cfg.csv = true;
         } else if (std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "-o")) {
             cfg.out_path = nextVal(args, &i, a);
         } else if (std.mem.startsWith(u8, a, "-")) {
@@ -228,13 +251,7 @@ fn writeOutput(io: std.Io, out_path: ?[]const u8, data: []const u8) !void {
 fn writeJsonFloatArray(jw: *jsonl.JsonWriter, values: []const f64) !void {
     try jw.beginArray();
     for (values) |v| {
-        if (jw.depth > 0 and jw.need_comma[jw.depth - 1]) try jw.out.writeByte(',');
-        if (jw.depth > 0) jw.need_comma[jw.depth - 1] = true;
-        if (!std.math.isFinite(v)) {
-            try jw.out.writeAll("null");
-        } else {
-            try jw.out.print("{d:.12}", .{v});
-        }
+        try jw.writeFloat(v);
     }
     try jw.endArray();
 }
@@ -354,6 +371,142 @@ fn runSingleModel(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig, base
         try w.writeAll("mode\teigenvalue\tcollectivity\n");
         for (0..res.n_modes) |m| {
             try w.print("{d}\t{d:.10}\t{d:.6}\n", .{ m + 1, res.eigenvalues[m], collectivity[m] });
+        }
+    }
+
+    try writeOutput(io, cfg.out_path, out.written());
+}
+
+fn runPrs(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
+    const path = cfg.input1 orelse fail("prs requires an input structure file", .{});
+    const model: enm.ModelKind = if (cfg.model_override) |mo| mo else if (cfg.pfanm) .pfanm else .anm;
+
+    var st = io_struct.loadCaNodes(allocator, io, path, .{ .chain = cfg.chain }) catch |err| {
+        fail("{s}: {s}", .{ path, @errorName(err) });
+    };
+    defer st.deinit();
+
+    const t0 = std.Io.Clock.awake.now(io);
+    var res = enm.solve(allocator, st.coords, .{
+        .model = model,
+        .solver = cfg.solver,
+        .device = cfg.device,
+        .n_modes = cfg.n_modes,
+        .cutoff = cfg.cutoff,
+        .gamma = cfg.gamma,
+        .block_size = cfg.block_size,
+    }) catch |err| {
+        fail("solve failed: {s}", .{@errorName(err)});
+    };
+    defer res.deinit();
+
+    var p = prs.calcPrs(allocator, &res, .{
+        .n_modes = cfg.n_modes,
+        .normalization = cfg.prs_norm,
+        .n_threads = cfg.n_threads,
+    }) catch |err| {
+        fail("prs failed: {s}", .{@errorName(err)});
+    };
+    defer p.deinit();
+    const t1 = std.Io.Clock.awake.now(io);
+    const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+
+    if (cfg.json) {
+        var jw = jsonl.JsonWriter.init(w);
+        try jw.beginObject();
+        try jw.fieldString("model", res.model.name());
+        try jw.fieldString("solver", res.solver.name());
+        try jw.fieldString("device", res.device_used.name());
+        try jw.fieldString("prs_norm", p.normalization.name());
+        try jw.fieldBool("exclude_diagonal", p.exclude_diagonal);
+        try jw.fieldString("input", path);
+        try jw.fieldInt("n_nodes", p.n_nodes);
+        try jw.fieldInt("n_modes_used", p.n_modes_used);
+        try jw.fieldFloat("cutoff", res.cutoff);
+        try jw.fieldFloat("gamma", res.gamma);
+        try jw.fieldFloat("elapsed_ms", elapsed_ms);
+
+        try jw.fieldKey("eigenvalues");
+        try writeJsonFloatArray(&jw, res.eigenvalues);
+        try jw.fieldKey("effectiveness");
+        try writeJsonFloatArray(&jw, p.effectiveness);
+        try jw.fieldKey("sensitivity");
+        try writeJsonFloatArray(&jw, p.sensitivity);
+        try jw.fieldKey("effectiveness_minmax");
+        try writeJsonFloatArray(&jw, p.effectiveness_minmax);
+        try jw.fieldKey("sensitivity_minmax");
+        try writeJsonFloatArray(&jw, p.sensitivity_minmax);
+        try jw.fieldKey("effectiveness_zscore");
+        try writeJsonFloatArray(&jw, p.effectiveness_zscore);
+        try jw.fieldKey("sensitivity_zscore");
+        try writeJsonFloatArray(&jw, p.sensitivity_zscore);
+        try jw.fieldKey("raw_mean_response");
+        try writeJsonFloatArray(&jw, p.raw_mean_response);
+        try jw.fieldKey("compliance");
+        try writeJsonFloatArray(&jw, p.compliance);
+
+        if (cfg.emit_vectors) {
+            try jw.fieldKey("eigenvectors");
+            try jw.beginArray();
+            for (0..res.n_modes) |m| {
+                try writeJsonFloatArray(&jw, res.mode(m));
+            }
+            try jw.endArray();
+        }
+        if (cfg.emit_matrix) {
+            try jw.fieldKey("response");
+            try jw.beginArray();
+            for (0..p.n_nodes) |r| {
+                try writeJsonFloatArray(&jw, p.response[r * p.n_nodes .. (r + 1) * p.n_nodes]);
+            }
+            try jw.endArray();
+
+            try jw.fieldKey("prs_matrix");
+            try jw.beginArray();
+            for (0..p.n_nodes) |r| {
+                try writeJsonFloatArray(&jw, p.prs_matrix[r * p.n_nodes .. (r + 1) * p.n_nodes]);
+            }
+            try jw.endArray();
+        }
+
+        try jw.endObject();
+        try w.writeByte('\n');
+    } else if (cfg.csv) {
+        try w.writeAll("index,chain,res_seq,res_name,effectiveness,sensitivity,effectiveness_minmax,sensitivity_minmax,effectiveness_zscore,sensitivity_zscore,raw_mean_response,compliance\n");
+        for (st.nodes, 0..) |nd, i| {
+            try w.print(
+                "{d},{s},{d},{s},{d:.10},{d:.10},{d:.10},{d:.10},{d:.10},{d:.10},{d:.10},{d:.10}\n",
+                .{
+                    i,
+                    nd.chainSlice(),
+                    nd.res_seq,
+                    nd.resNameSlice(),
+                    p.effectiveness[i],
+                    p.sensitivity[i],
+                    p.effectiveness_minmax[i],
+                    p.sensitivity_minmax[i],
+                    p.effectiveness_zscore[i],
+                    p.sensitivity_zscore[i],
+                    p.raw_mean_response[i],
+                    p.compliance[i],
+                },
+            );
+        }
+    } else {
+        try w.print(
+            "znma prs ({s}, {s}, norm={s}) | nodes={d} modes={d} cutoff={d:.2} A | {d:.2} ms\n",
+            .{ res.model.name(), res.solver.name(), p.normalization.name(), p.n_nodes, p.n_modes_used, res.cutoff, elapsed_ms },
+        );
+        try w.writeAll("index\tchain\tres_seq\tres_name\teffectiveness\tsensitivity\tcompliance\n");
+        for (st.nodes, 0..) |nd, i| {
+            try w.print(
+                "{d}\t{s}\t{d}\t{s}\t{d:.8}\t{d:.8}\t{d:.8}\n",
+                .{ i, nd.chainSlice(), nd.res_seq, nd.resNameSlice(), p.effectiveness[i], p.sensitivity[i], p.compliance[i] },
+            );
         }
     }
 
@@ -516,6 +669,7 @@ pub fn main(init: std.process.Init) !void {
         .anm => try runSingleModel(gpa, io, cfg, .anm),
         .gnm => try runSingleModel(gpa, io, cfg, .gnm),
         .rtb => try runSingleModel(gpa, io, cfg, .rtb),
+        .prs => try runPrs(gpa, io, cfg),
         .overlap => try runOverlap(gpa, io, cfg),
         .animate => try runAnimate(gpa, io, cfg),
     }
@@ -539,4 +693,14 @@ test "parseArgs parses subcommands and options" {
     try std.testing.expectEqualStrings("A", c2.chain.?);
     try std.testing.expect(c2.pfanm);
     try std.testing.expectEqual(enm.DeviceKind.metal, c2.device);
+
+    const a3 = [_][]const u8{ "znma", "prs", "1ubq.cif.gz", "--pfanm", "--prs-norm", "rmsd", "--threads", "4", "--emit-matrix", "--csv" };
+    const c3 = parseArgs(&a3);
+    try std.testing.expectEqual(Command.prs, c3.cmd);
+    try std.testing.expectEqualStrings("1ubq.cif.gz", c3.input1.?);
+    try std.testing.expect(c3.pfanm);
+    try std.testing.expectEqual(prs.Normalization.row_rmsd, c3.prs_norm);
+    try std.testing.expectEqual(@as(usize, 4), c3.n_threads);
+    try std.testing.expect(c3.emit_matrix);
+    try std.testing.expect(c3.csv);
 }
