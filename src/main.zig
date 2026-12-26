@@ -8,6 +8,7 @@ const linalg = znma.linalg;
 const enm = znma.enm;
 const analysis = znma.analysis;
 const prs = znma.prs;
+const mechanics = znma.mechanics;
 const io_struct = znma.io_struct;
 
 const usage_text =
@@ -21,6 +22,7 @@ const usage_text =
     \\  gnm <input>                     Gaussian Network Model (default cutoff 10.0 A)
     \\  rtb <input>                     Rotations-Translations of Blocks ENM
     \\  prs <input>                     Perturbation Response Scanning (LRT effectiveness & sensitivity)
+    \\  mechanics <input>               Analytical force constants, LRT inflation, leverage & Fast-DPA
     \\  overlap <ref> <target>          Conformational overlap & RMSIP between two structures
     \\  animate <input>                 Write multi-model PDB/mmCIF animation along a mode
     \\  version                         Print version
@@ -39,8 +41,19 @@ const usage_text =
     \\  --gamma G                       Spring constant (default: 1.0)
     \\  --block-size N                  Residues per RTB block (default: 5)
     \\  --chain ID                      Filter to a single chain ID
-    \\  --threads N                     CPU threads for PRS computation (default: 0=auto)
+    \\  --threads N                     CPU threads for PRS/mechanics computation (default: 0=auto)
     \\  --prs-norm prody|rmsd|none      PRS normalization mode (default: prody)
+    \\  --lining I0,I1,...              0-based CA lining indices for mechanics cavity observables
+    \\  --center X,Y,Z                  Cavity center for mechanics (default: lining centroid)
+    \\  --probes X,Y,Z;...              Semicolon-separated probe coords for binding leverage
+    \\  --probes-b X,Y,Z;...            Second probe set for leverage coupling
+    \\  --shell-radius R                Shell cutoff for LRT local strain ratio (default: 10.0)
+    \\  --target-dr D                   Target radial expansion for LRT inflation (default: 1.0)
+    \\  --occl-dist D                   Occlusion distance for binding leverage (default: 3.5)
+    \\  --pair-cutoff R                 Pair distance cutoff for binding leverage (default: 15.0)
+    \\  --delta-k K                     Virtual spring stiffening for Fast-DPA (default: 1.0)
+    \\  --dpa-cutoff R                  Pair distance cutoff for Fast-DPA (default: 15.0)
+    \\  --emit-disp                     Include LRT dx* displacement in mechanics JSON output
     \\  --mode M                        1-based mode index for animate (default: 1)
     \\  --frames N                      Number of frames for animate (default: 20)
     \\  --amplitude A                   Peak RMSD displacement in Angstrom (default: 2.0)
@@ -49,7 +62,7 @@ const usage_text =
     \\  --emit-dccm                     Include N x N DCCM matrix in JSON output
     \\  --emit-matrix                   Include N x N raw response & PRS matrices in prs JSON output
     \\  --json                          Emit machine-readable JSON
-    \\  --csv                           Emit CSV table (for prs)
+    \\  --csv                           Emit CSV table (for prs/mechanics)
     \\  --out PATH                      Write output to PATH instead of stdout
     \\  -h, --help                      Show help
     \\  -V, --version                   Show version
@@ -61,6 +74,7 @@ const Command = enum {
     gnm,
     rtb,
     prs,
+    mechanics,
     overlap,
     animate,
     version,
@@ -82,6 +96,17 @@ const CliConfig = struct {
     chain: ?[]const u8 = null,
     n_threads: usize = 0,
     prs_norm: prs.Normalization = .row_prody,
+    lining_spec: ?[]const u8 = null,
+    center_spec: ?[]const u8 = null,
+    probes_spec: ?[]const u8 = null,
+    probes_b_spec: ?[]const u8 = null,
+    shell_radius: f64 = 10.0,
+    target_dr: f64 = 1.0,
+    occl_dist: f64 = 3.5,
+    pair_cutoff: f64 = 15.0,
+    delta_k: f64 = 1.0,
+    dpa_cutoff: f64 = 15.0,
+    emit_disp: bool = false,
     mode_idx_1based: usize = 1,
     n_frames: usize = 20,
     amplitude: f64 = 2.0,
@@ -114,6 +139,8 @@ fn parseArgs(args: []const []const u8) CliConfig {
         cfg.cmd = .rtb;
     } else if (std.mem.eql(u8, first, "prs")) {
         cfg.cmd = .prs;
+    } else if (std.mem.eql(u8, first, "mechanics")) {
+        cfg.cmd = .mechanics;
     } else if (std.mem.eql(u8, first, "overlap")) {
         cfg.cmd = .overlap;
     } else if (std.mem.eql(u8, first, "animate")) {
@@ -183,6 +210,34 @@ fn parseArgs(args: []const []const u8) CliConfig {
         } else if (std.mem.eql(u8, a, "--prs-norm")) {
             const v = nextVal(args, &i, a);
             cfg.prs_norm = prs.Normalization.parse(v) orelse fail("invalid --prs-norm '{s}' (prody|rmsd|none)", .{v});
+        } else if (std.mem.eql(u8, a, "--lining")) {
+            cfg.lining_spec = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--center")) {
+            cfg.center_spec = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--probes")) {
+            cfg.probes_spec = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--probes-b")) {
+            cfg.probes_b_spec = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--shell-radius")) {
+            const v = nextVal(args, &i, a);
+            cfg.shell_radius = std.fmt.parseFloat(f64, v) catch fail("invalid --shell-radius '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--target-dr")) {
+            const v = nextVal(args, &i, a);
+            cfg.target_dr = std.fmt.parseFloat(f64, v) catch fail("invalid --target-dr '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--occl-dist")) {
+            const v = nextVal(args, &i, a);
+            cfg.occl_dist = std.fmt.parseFloat(f64, v) catch fail("invalid --occl-dist '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--pair-cutoff")) {
+            const v = nextVal(args, &i, a);
+            cfg.pair_cutoff = std.fmt.parseFloat(f64, v) catch fail("invalid --pair-cutoff '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--delta-k")) {
+            const v = nextVal(args, &i, a);
+            cfg.delta_k = std.fmt.parseFloat(f64, v) catch fail("invalid --delta-k '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--dpa-cutoff")) {
+            const v = nextVal(args, &i, a);
+            cfg.dpa_cutoff = std.fmt.parseFloat(f64, v) catch fail("invalid --dpa-cutoff '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--emit-disp")) {
+            cfg.emit_disp = true;
         } else if (std.mem.eql(u8, a, "--mode")) {
             const v = nextVal(args, &i, a);
             cfg.mode_idx_1based = std.fmt.parseInt(usize, v, 10) catch fail("invalid --mode '{s}'", .{v});
@@ -513,6 +568,344 @@ fn runPrs(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
     try writeOutput(io, cfg.out_path, out.written());
 }
 
+fn parseIndexList(allocator: std.mem.Allocator, spec: []const u8) ![]usize {
+    var list: std.ArrayList(usize) = .empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.tokenizeScalar(u8, spec, ',');
+    while (it.next()) |tok| {
+        const trimmed = std.mem.trim(u8, tok, " \t");
+        if (trimmed.len == 0) continue;
+        const idx = std.fmt.parseInt(usize, trimmed, 10) catch fail("invalid residue index '{s}'", .{trimmed});
+        try list.append(allocator, idx);
+    }
+    if (list.items.len == 0) fail("empty residue index list '{s}'", .{spec});
+    return list.toOwnedSlice(allocator);
+}
+
+fn parseVec3(spec: []const u8) commons.geom.Vec3 {
+    var it = std.mem.tokenizeScalar(u8, spec, ',');
+    const sx = it.next() orelse fail("invalid 3D coordinate '{s}' (expected X,Y,Z)", .{spec});
+    const sy = it.next() orelse fail("invalid 3D coordinate '{s}' (expected X,Y,Z)", .{spec});
+    const sz = it.next() orelse fail("invalid 3D coordinate '{s}' (expected X,Y,Z)", .{spec});
+    if (it.next() != null) fail("invalid 3D coordinate '{s}' (expected X,Y,Z)", .{spec});
+    const x = std.fmt.parseFloat(f64, std.mem.trim(u8, sx, " \t")) catch fail("invalid x coordinate '{s}'", .{sx});
+    const y = std.fmt.parseFloat(f64, std.mem.trim(u8, sy, " \t")) catch fail("invalid y coordinate '{s}'", .{sy});
+    const z = std.fmt.parseFloat(f64, std.mem.trim(u8, sz, " \t")) catch fail("invalid z coordinate '{s}'", .{sz});
+    return commons.geom.Vec3.init(x, y, z);
+}
+
+fn parseVec3List(allocator: std.mem.Allocator, spec: []const u8) ![]commons.geom.Vec3 {
+    var list: std.ArrayList(commons.geom.Vec3) = .empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.tokenizeScalar(u8, spec, ';');
+    while (it.next()) |tok| {
+        const trimmed = std.mem.trim(u8, tok, " \t");
+        if (trimmed.len == 0) continue;
+        try list.append(allocator, parseVec3(trimmed));
+    }
+    if (list.items.len == 0) fail("empty probe coordinate list '{s}'", .{spec});
+    return list.toOwnedSlice(allocator);
+}
+
+fn writeRigidityJson(jw: *jsonl.JsonWriter, c: mechanics.WallRigidityContrast) !void {
+    try jw.beginObject();
+    try jw.fieldFloat("mean_k", c.mean_k);
+    try jw.fieldFloat("std_k", c.std_k);
+    try jw.fieldFloat("cv_k", c.cv_k);
+    try jw.fieldFloat("max_k", c.max_k);
+    try jw.fieldFloat("min_k", c.min_k);
+    try jw.endObject();
+}
+
+fn writeLeverageJson(jw: *jsonl.JsonWriter, lev: *const mechanics.BindingLeverageResult) !void {
+    try jw.beginObject();
+    try jw.fieldString("weighting", lev.weighting.name());
+    try jw.fieldInt("n_modes_used", lev.n_modes_used);
+    try jw.fieldInt("n_occluded_pairs", lev.n_occluded_pairs);
+    try jw.fieldFloat("leverage", lev.leverage);
+    try jw.fieldKey("leverage_mode");
+    try writeJsonFloatArray(jw, lev.leverage_mode);
+    try jw.endObject();
+}
+
+fn runMechanics(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
+    const path = cfg.input1 orelse fail("mechanics requires an input structure file", .{});
+    const model: enm.ModelKind = if (cfg.model_override) |mo| mo else if (cfg.pfanm) .pfanm else .anm;
+    if (model == .gnm) fail("mechanics requires a 3D model (anm, pfanm, or rtb)", .{});
+
+    var st = io_struct.loadCaNodes(allocator, io, path, .{ .chain = cfg.chain }) catch |err| {
+        fail("{s}: {s}", .{ path, @errorName(err) });
+    };
+    defer st.deinit();
+
+    const t0 = std.Io.Clock.awake.now(io);
+    var res = enm.solve(allocator, st.coords, .{
+        .model = model,
+        .solver = cfg.solver,
+        .device = cfg.device,
+        .n_modes = cfg.n_modes,
+        .cutoff = cfg.cutoff,
+        .gamma = cfg.gamma,
+        .block_size = cfg.block_size,
+    }) catch |err| {
+        fail("solve failed: {s}", .{@errorName(err)});
+    };
+    defer res.deinit();
+
+    var fc = mechanics.residueForceConstants(allocator, &res, st.coords, .{
+        .n_modes = cfg.n_modes,
+        .n_threads = cfg.n_threads,
+    }) catch |err| {
+        fail("force constants failed: {s}", .{@errorName(err)});
+    };
+    defer fc.deinit();
+
+    const all_idx = try allocator.alloc(usize, st.coords.len);
+    defer allocator.free(all_idx);
+    for (all_idx, 0..) |*slot, idx| slot.* = idx;
+    const summary = try mechanics.wallRigidityContrast(fc.force_constants, all_idx);
+
+    const lining_opt: ?[]usize = if (cfg.lining_spec) |s| try parseIndexList(allocator, s) else null;
+    defer if (lining_opt) |l| allocator.free(l);
+
+    var center_opt: ?commons.geom.Vec3 = if (cfg.center_spec) |s| parseVec3(s) else null;
+    if (center_opt == null) {
+        if (lining_opt) |lining| {
+            var acc = commons.geom.Vec3.zero;
+            for (lining) |idx| {
+                if (idx >= st.coords.len) fail("lining index {d} out of bounds (n_nodes={d})", .{ idx, st.coords.len });
+                acc = acc.add(st.coords[idx]);
+            }
+            center_opt = acc.scale(1.0 / @as(f64, @floatFromInt(lining.len)));
+        }
+    }
+
+    const probes_owned: ?[]commons.geom.Vec3 = if (cfg.probes_spec) |s| try parseVec3List(allocator, s) else null;
+    defer if (probes_owned) |p| allocator.free(p);
+    var single_probe: [1]commons.geom.Vec3 = undefined;
+    const probes_slice: ?[]const commons.geom.Vec3 = if (probes_owned) |p|
+        p
+    else if (center_opt) |c| blk: {
+        single_probe[0] = c;
+        break :blk single_probe[0..1];
+    } else null;
+
+    const probes_b_opt: ?[]commons.geom.Vec3 = if (cfg.probes_b_spec) |s| try parseVec3List(allocator, s) else null;
+    defer if (probes_b_opt) |p| allocator.free(p);
+
+    var disp_buf: ?[]f64 = null;
+    defer if (disp_buf) |d| allocator.free(d);
+    if (cfg.emit_disp and lining_opt != null) {
+        disp_buf = try allocator.alloc(f64, res.dim);
+    }
+
+    const infl_opt: ?mechanics.LrtInflationResult = if (lining_opt) |lining|
+        mechanics.directedLrtInflation(allocator, &res, st.coords, center_opt.?, lining, .{
+            .shell_radius = cfg.shell_radius,
+            .target_dr = cfg.target_dr,
+            .n_modes = cfg.n_modes,
+            .n_threads = cfg.n_threads,
+            .out_disp = disp_buf,
+        }) catch |err| fail("directedLrtInflation failed: {s}", .{@errorName(err)})
+    else
+        null;
+
+    const wall_opt: ?mechanics.WallRigidityContrast = if (lining_opt) |lining|
+        mechanics.wallRigidityContrast(fc.force_constants, lining) catch |err| fail("wallRigidityContrast failed: {s}", .{@errorName(err)})
+    else
+        null;
+
+    const dpa_opt: ?mechanics.FastDpaResult = if (lining_opt) |lining|
+        mechanics.fastDpaEntropy(allocator, &res, st.coords, lining, .{
+            .delta_k = cfg.delta_k,
+            .rc = cfg.dpa_cutoff,
+            .n_modes = cfg.n_modes,
+            .n_threads = cfg.n_threads,
+        }) catch |err| fail("fastDpaEntropy failed: {s}", .{@errorName(err)})
+    else
+        null;
+
+    var lev_unit_opt: ?mechanics.BindingLeverageResult = if (probes_slice) |probes|
+        mechanics.bindingLeverage(allocator, &res, st.coords, probes, .{
+            .occl_dist = cfg.occl_dist,
+            .pair_cutoff = cfg.pair_cutoff,
+            .weighting = .unit,
+            .n_modes = cfg.n_modes,
+            .n_threads = cfg.n_threads,
+        }) catch |err| fail("bindingLeverage(unit) failed: {s}", .{@errorName(err)})
+    else
+        null;
+    defer if (lev_unit_opt) |*lv| lv.deinit();
+
+    var lev_therm_opt: ?mechanics.BindingLeverageResult = if (probes_slice) |probes|
+        mechanics.bindingLeverage(allocator, &res, st.coords, probes, .{
+            .occl_dist = cfg.occl_dist,
+            .pair_cutoff = cfg.pair_cutoff,
+            .weighting = .thermal,
+            .n_modes = cfg.n_modes,
+            .n_threads = cfg.n_threads,
+        }) catch |err| fail("bindingLeverage(thermal) failed: {s}", .{@errorName(err)})
+    else
+        null;
+    defer if (lev_therm_opt) |*lv| lv.deinit();
+
+    var lc_unit_opt: ?f64 = null;
+    var lc_therm_opt: ?f64 = null;
+    if (probes_b_opt) |probes_b| {
+        if (lev_unit_opt) |*lu| {
+            var lu_b = mechanics.bindingLeverage(allocator, &res, st.coords, probes_b, .{
+                .occl_dist = cfg.occl_dist,
+                .pair_cutoff = cfg.pair_cutoff,
+                .weighting = .unit,
+                .n_modes = cfg.n_modes,
+                .n_threads = cfg.n_threads,
+            }) catch |err| fail("bindingLeverage(unit, probes-b) failed: {s}", .{@errorName(err)});
+            defer lu_b.deinit();
+            lc_unit_opt = try mechanics.leverageCoupling(lu.leverage_mode, lu_b.leverage_mode);
+        }
+        if (lev_therm_opt) |*lt| {
+            var lt_b = mechanics.bindingLeverage(allocator, &res, st.coords, probes_b, .{
+                .occl_dist = cfg.occl_dist,
+                .pair_cutoff = cfg.pair_cutoff,
+                .weighting = .thermal,
+                .n_modes = cfg.n_modes,
+                .n_threads = cfg.n_threads,
+            }) catch |err| fail("bindingLeverage(thermal, probes-b) failed: {s}", .{@errorName(err)});
+            defer lt_b.deinit();
+            lc_therm_opt = try mechanics.leverageCoupling(lt.leverage_mode, lt_b.leverage_mode);
+        }
+    }
+
+    const t1 = std.Io.Clock.awake.now(io);
+    const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+
+    if (cfg.json) {
+        var jw = jsonl.JsonWriter.init(w);
+        try jw.beginObject();
+        try jw.fieldString("model", res.model.name());
+        try jw.fieldString("solver", res.solver.name());
+        try jw.fieldString("device", res.device_used.name());
+        try jw.fieldString("input", path);
+        try jw.fieldInt("n_nodes", fc.n_nodes);
+        try jw.fieldInt("n_modes_used", fc.n_modes_used);
+        try jw.fieldFloat("cutoff", res.cutoff);
+        try jw.fieldFloat("gamma", res.gamma);
+        try jw.fieldFloat("elapsed_ms", elapsed_ms);
+
+        try jw.fieldKey("stiffness_summary");
+        try writeRigidityJson(&jw, summary);
+
+        try jw.fieldKey("eigenvalues");
+        try writeJsonFloatArray(&jw, res.eigenvalues);
+        try jw.fieldKey("force_constants");
+        try writeJsonFloatArray(&jw, fc.force_constants);
+        try jw.fieldKey("variance");
+        try writeJsonFloatArray(&jw, fc.variance);
+
+        if (wall_opt) |wall| {
+            try jw.fieldKey("wall_rigidity");
+            try writeRigidityJson(&jw, wall);
+        }
+        if (infl_opt) |infl| {
+            try jw.fieldKey("lrt_inflation");
+            try jw.beginObject();
+            try jw.fieldFloat("chi_open", infl.chi_open);
+            try jw.fieldFloat("min_elastic_energy", infl.min_elastic_energy);
+            try jw.fieldFloat("self_compliance", infl.self_compliance);
+            try jw.fieldFloat("coop_ratio", infl.coop_ratio);
+            try jw.fieldFloat("local_strain_ratio", infl.local_strain_ratio);
+            try jw.fieldInt("dominant_mode", infl.dominant_mode);
+            try jw.fieldFloat("dominant_mode_fraction", infl.dominant_mode_fraction);
+            try jw.fieldInt("n_modes_used", infl.n_modes_used);
+            if (disp_buf) |d| {
+                try jw.fieldKey("disp");
+                try writeJsonFloatArray(&jw, d);
+            }
+            try jw.endObject();
+        }
+        if (lev_unit_opt) |*lu| {
+            try jw.fieldKey("binding_leverage_unit");
+            try writeLeverageJson(&jw, lu);
+        }
+        if (lev_therm_opt) |*lt| {
+            try jw.fieldKey("binding_leverage_thermal");
+            try writeLeverageJson(&jw, lt);
+        }
+        if (lc_unit_opt) |lcu| {
+            try jw.fieldFloat("leverage_coupling_unit", lcu);
+        }
+        if (lc_therm_opt) |lct| {
+            try jw.fieldFloat("leverage_coupling_thermal", lct);
+        }
+        if (dpa_opt) |dpa| {
+            try jw.fieldKey("fast_dpa");
+            try jw.beginObject();
+            try jw.fieldFloat("entropy", dpa.entropy);
+            try jw.fieldInt("n_springs", dpa.n_springs);
+            try jw.fieldInt("n_modes_used", dpa.n_modes_used);
+            try jw.fieldFloat("total_dlam", dpa.total_dlam);
+            try jw.fieldInt("dominant_mode", dpa.dominant_mode);
+            try jw.fieldFloat("dominant_mode_entropy", dpa.dominant_mode_entropy);
+            try jw.endObject();
+        }
+        if (cfg.emit_vectors) {
+            try jw.fieldKey("eigenvectors");
+            try jw.beginArray();
+            for (0..res.n_modes) |m| {
+                try writeJsonFloatArray(&jw, res.mode(m));
+            }
+            try jw.endArray();
+        }
+
+        try jw.endObject();
+        try w.writeByte('\n');
+    } else if (cfg.csv) {
+        try w.writeAll("index,chain,res_seq,res_name,force_constant,variance\n");
+        for (st.nodes, 0..) |nd, i| {
+            try w.print(
+                "{d},{s},{d},{s},{d:.10},{d:.10}\n",
+                .{ i, nd.chainSlice(), nd.res_seq, nd.resNameSlice(), fc.force_constants[i], fc.variance[i] },
+            );
+        }
+    } else {
+        try w.print(
+            "znma mechanics ({s}, {s}) | nodes={d} modes={d} cutoff={d:.2} A | mean_k={d:.4} std_k={d:.4} cv_k={d:.4} min_k={d:.4} max_k={d:.4} | {d:.2} ms\n",
+            .{ res.model.name(), res.solver.name(), fc.n_nodes, fc.n_modes_used, res.cutoff, summary.mean_k, summary.std_k, summary.cv_k, summary.min_k, summary.max_k, elapsed_ms },
+        );
+        if (infl_opt) |infl| {
+            try w.print(
+                "lrt_inflation | chi_open={d:.6} min_E={d:.6} self_comp={d:.6} coop={d:.6} local_strain={d:.6} dom_mode={d}\n",
+                .{ infl.chi_open, infl.min_elastic_energy, infl.self_compliance, infl.coop_ratio, infl.local_strain_ratio, infl.dominant_mode },
+            );
+        }
+        if (lev_unit_opt) |lu| {
+            try w.print(
+                "binding_leverage | occluded_pairs={d} unit={d:.6} thermal={d:.6}\n",
+                .{ lu.n_occluded_pairs, lu.leverage, if (lev_therm_opt) |lt| lt.leverage else 0.0 },
+            );
+        }
+        if (dpa_opt) |dpa| {
+            try w.print(
+                "fast_dpa | springs={d} entropy={d:.6} total_dlam={d:.6} dom_mode={d}\n",
+                .{ dpa.n_springs, dpa.entropy, dpa.total_dlam, dpa.dominant_mode },
+            );
+        }
+        try w.writeAll("index\tchain\tres_seq\tres_name\tforce_constant\tvariance\n");
+        for (st.nodes, 0..) |nd, i| {
+            try w.print(
+                "{d}\t{s}\t{d}\t{s}\t{d:.8}\t{d:.8}\n",
+                .{ i, nd.chainSlice(), nd.res_seq, nd.resNameSlice(), fc.force_constants[i], fc.variance[i] },
+            );
+        }
+    }
+
+    try writeOutput(io, cfg.out_path, out.written());
+}
+
 fn runOverlap(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
     const p1 = cfg.input1 orelse fail("overlap requires <ref> <target>", .{});
     const p2 = cfg.input2 orelse fail("overlap requires <ref> <target>", .{});
@@ -670,6 +1063,7 @@ pub fn main(init: std.process.Init) !void {
         .gnm => try runSingleModel(gpa, io, cfg, .gnm),
         .rtb => try runSingleModel(gpa, io, cfg, .rtb),
         .prs => try runPrs(gpa, io, cfg),
+        .mechanics => try runMechanics(gpa, io, cfg),
         .overlap => try runOverlap(gpa, io, cfg),
         .animate => try runAnimate(gpa, io, cfg),
     }
@@ -703,4 +1097,35 @@ test "parseArgs parses subcommands and options" {
     try std.testing.expectEqual(@as(usize, 4), c3.n_threads);
     try std.testing.expect(c3.emit_matrix);
     try std.testing.expect(c3.csv);
+
+    const a4 = [_][]const u8{
+        "znma",
+        "mechanics",
+        "1crn.cif.gz",
+        "--lining",
+        "0,2,4",
+        "--center",
+        "1.0,2.0,3.0",
+        "--shell-radius",
+        "8.5",
+        "--target-dr",
+        "1.5",
+        "--occl-dist",
+        "4.0",
+        "--delta-k",
+        "2.5",
+        "--emit-disp",
+        "--json",
+    };
+    const c4 = parseArgs(&a4);
+    try std.testing.expectEqual(Command.mechanics, c4.cmd);
+    try std.testing.expectEqualStrings("1crn.cif.gz", c4.input1.?);
+    try std.testing.expectEqualStrings("0,2,4", c4.lining_spec.?);
+    try std.testing.expectEqualStrings("1.0,2.0,3.0", c4.center_spec.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.5), c4.shell_radius, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), c4.target_dr, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0), c4.occl_dist, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), c4.delta_k, 1e-9);
+    try std.testing.expect(c4.emit_disp);
+    try std.testing.expect(c4.json);
 }
